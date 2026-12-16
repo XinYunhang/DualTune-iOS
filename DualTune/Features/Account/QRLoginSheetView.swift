@@ -44,7 +44,7 @@ struct QRLoginSheetView: View {
 
                 Text(statusMessage)
                     .font(.subheadline)
-                    .foregroundStyle(errorMessage == nil ? .primary : .orange)
+                    .foregroundStyle(errorMessage == nil ? Color.primary : Color.orange)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
 

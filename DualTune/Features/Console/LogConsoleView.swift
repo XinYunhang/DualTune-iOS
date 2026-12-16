@@ -160,7 +160,7 @@ struct LogConsoleView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(isSelected ? Color.accentColor.opacity(0.18) : Color(.secondarySystemBackground))
-                .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)

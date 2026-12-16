@@ -270,7 +270,7 @@ struct MiniPlayerSheetView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
                 .background(isSelected ? Color.indigo.opacity(0.2) : Color.secondary.opacity(0.12))
-                .foregroundStyle(isSelected ? .indigo : .primary)
+                .foregroundStyle(isSelected ? Color.indigo : Color.primary)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)

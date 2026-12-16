@@ -40,10 +40,11 @@ public struct HTTPResponse: Sendable {
     }
 }
 
-/// Captures `Set-Cookie` headers across every HTTP redirect hop during QR login handshakes.
+/// Captures `Set-Cookie` headers and redirect URLs across every HTTP hop during QR login handshakes.
 private final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var accumulatedCookies: [String: String]
+    private var visitedURLs: [URL] = []
     private let referer: String?
     private let userAgent: String
 
@@ -61,9 +62,16 @@ private final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate, @
         let extracted = DirectHTTPClient.extractCookies(from: response)
         guard !extracted.isEmpty else { return }
         lock.lock()
-        for (key, value) in extracted {
+        for (key, value) in extracted where !value.isEmpty {
             accumulatedCookies[key] = value
         }
+        lock.unlock()
+    }
+
+    func recordURL(_ url: URL?) {
+        guard let url else { return }
+        lock.lock()
+        visitedURLs.append(url)
         lock.unlock()
     }
 
@@ -71,6 +79,12 @@ private final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate, @
         lock.lock()
         defer { lock.unlock() }
         return accumulatedCookies
+    }
+
+    func snapshotVisitedURLs() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return visitedURLs
     }
 
     func urlSession(
@@ -81,6 +95,8 @@ private final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate, @
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         mergeCookies(from: response)
+        recordURL(response.url)
+        recordURL(request.url)
         let currentCookies = snapshotCookies()
 
         var nextRequest = request
@@ -93,7 +109,7 @@ private final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate, @
                 .keys
                 .sorted()
                 .compactMap { key -> String? in
-                    guard let value = currentCookies[key], !key.isEmpty else { return nil }
+                    guard let value = currentCookies[key], !key.isEmpty, !value.isEmpty else { return nil }
                     return "\(key)=\(value)"
                 }
                 .joined(separator: "; ")
@@ -217,6 +233,28 @@ public final class DirectHTTPClient: @unchecked Sendable {
         category: LogCategory,
         endpointLabel: String
     ) async throws -> (finalResponse: HTTPResponse, accumulatedCookies: [String: String]) {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let result = try await sendCollectingRedirects(
+            request,
+            initialCookies: initialCookies,
+            referer: referer,
+            userAgent: userAgent,
+            category: category,
+            endpointLabel: endpointLabel
+        )
+        return (result.finalResponse, result.accumulatedCookies)
+    }
+
+    /// Sends any `URLRequest` (GET or POST) while capturing all `Set-Cookie` headers and redirect hop URLs.
+    public func sendCollectingRedirects(
+        _ originalRequest: URLRequest,
+        initialCookies: [String: String] = [:],
+        referer: String? = nil,
+        userAgent: String,
+        category: LogCategory,
+        endpointLabel: String
+    ) async throws -> (finalResponse: HTTPResponse, accumulatedCookies: [String: String], visitedURLs: [URL]) {
         let start = Date()
         let collector = RedirectCookieCollector(
             initialCookies: initialCookies,
@@ -230,18 +268,19 @@ public final class DirectHTTPClient: @unchecked Sendable {
         )
         defer { redirectSession.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        var request = originalRequest
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let referer {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
         if !initialCookies.isEmpty {
             let header = initialCookies.keys.sorted().compactMap { key -> String? in
-                guard let value = initialCookies[key] else { return nil }
+                guard let value = initialCookies[key], !key.isEmpty, !value.isEmpty else { return nil }
                 return "\(key)=\(value)"
             }.joined(separator: "; ")
-            request.setValue(header, forHTTPHeaderField: "Cookie")
+            if !header.isEmpty {
+                request.setValue(header, forHTTPHeaderField: "Cookie")
+            }
         }
 
         do {
@@ -253,7 +292,9 @@ public final class DirectHTTPClient: @unchecked Sendable {
             }
 
             collector.mergeCookies(from: httpResponse)
+            collector.recordURL(httpResponse.url)
             let allCookies = collector.snapshotCookies()
+            let visitedURLs = collector.snapshotVisitedURLs()
             let wrapped = HTTPResponse(
                 statusCode: httpResponse.statusCode,
                 data: data,
@@ -272,7 +313,7 @@ public final class DirectHTTPClient: @unchecked Sendable {
                     "cookieCount": "\(allCookies.count)"
                 ]
             )
-            return (wrapped, allCookies)
+            return (wrapped, allCookies, visitedURLs)
         } catch let error as PlaybackError {
             throw error
         } catch let urlError as URLError {
@@ -290,9 +331,14 @@ public final class DirectHTTPClient: @unchecked Sendable {
             }
         }
         guard let url = response.url else { return [:] }
+        let now = Date()
         let parsed = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
         var result: [String: String] = [:]
         for cookie in parsed where !cookie.name.isEmpty {
+            // Skip cookie-deletion instructions (`value == ""` or `Expires` in the past)
+            // so `ptlogin2.check_sig` never wipes valid cookies set on earlier hops.
+            if cookie.value.isEmpty { continue }
+            if let expiresDate = cookie.expiresDate, expiresDate <= now { continue }
             result[cookie.name] = cookie.value
         }
         return result

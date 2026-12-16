@@ -130,8 +130,19 @@ public enum LogRedactor {
         return output
     }
 
+    private static let benignMetadataKeys: Set<String> = [
+        "cookiecount",
+        "cookiekeys",
+        "headerkeys",
+        "sensitiveheaderkeys",
+        "keycount"
+    ]
+
     private static func isSensitiveKey(_ key: String) -> Bool {
         let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if benignMetadataKeys.contains(lower) {
+            return false
+        }
         if sensitiveKeys.contains(lower) {
             return true
         }

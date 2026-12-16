@@ -146,8 +146,8 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
         }
 
         let (json, response) = try await postEapi(
-            eapiPath: "/eapi/login/qrcode/check",
-            apiPath: "/api/login/qrcode/check",
+            eapiPath: "/eapi/login/qrcode/client/login",
+            apiPath: "/api/login/qrcode/client/login",
             params: [
                 "type": 1,
                 "key": session.id

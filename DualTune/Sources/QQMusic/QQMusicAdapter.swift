@@ -504,10 +504,11 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
     private func postGateway(
         modules: [String: Any],
         endpointTag: String,
-        useSignedEndpoint: Bool = true
+        useSignedEndpoint: Bool = true,
+        overrideCredentials: PlatformCredentials? = nil
     ) async throws -> (json: [String: Any], response: HTTPResponse) {
         let start = Date()
-        let credentials = keychain.loadCredentials(for: .qq)
+        let credentials = overrideCredentials ?? keychain.loadCredentials(for: .qq)
         let ctx = credentials.map(extractAuthContext(from:))
 
         var comm: [String: Any] = [
@@ -633,26 +634,35 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                 category: .auth,
                 endpointLabel: "ptlogin2.check_sig"
             )
-            for (k, v) in redirectCookies {
+            for (k, v) in redirectCookies where !v.isEmpty {
                 collected[k] = v
             }
         }
 
-        // If `p_skey` was captured from graph.qq.com, attempt OAuth2 authorize -> musicu `QQLogin` exchange.
-        if let pSkey = collected["p_skey"], !pSkey.isEmpty {
+        let pSkey = collected["p_skey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let uinValue = firstNonEmptyValue(forKeys: ["uin", "p_uin", "superuin", "o_cookie", "wxuin"], in: collected) ?? ""
+        logger.info(
+            category: .auth,
+            "QQ check_sig cookie summary",
+            metadata: [
+                "cookieKeys": collected.keys.sorted().joined(separator: ","),
+                "hasPSkey": pSkey.isEmpty ? "false" : "true",
+                "hasUin": uinValue.isEmpty ? "false" : "true"
+            ]
+        )
+
+        // If `p_skey` was captured from graph.qq.com, perform OAuth2 authorize -> musicu `QQLogin` exchange.
+        if !pSkey.isEmpty {
             let gTk = QQMusicSigner.gTk(from: pSkey)
             if let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize") {
                 var authReq = URLRequest(url: authURL)
                 authReq.httpMethod = "POST"
-                authReq.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-                authReq.setValue("https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1", forHTTPHeaderField: "Referer")
+                authReq.setValue(
+                    "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1",
+                    forHTTPHeaderField: "Referer"
+                )
+                authReq.setValue("https://graph.qq.com", forHTTPHeaderField: "Origin")
                 authReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-
-                let cookieHeader = collected.keys.sorted().compactMap { key -> String? in
-                    guard let val = collected[key] else { return nil }
-                    return "\(key)=\(val)"
-                }.joined(separator: "; ")
-                authReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
 
                 let formFields = [
                     "response_type=code",
@@ -661,24 +671,59 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                     "scope=all",
                     "state=state",
                     "switch=",
-                    "form_submit=1",
+                    "from_ptlogin=1",
+                    "src=1",
+                    "update_auth=1",
+                    "openapi=1010_1030",
                     "g_tk=\(gTk)",
-                    "auth_time=\(Int(Date().timeIntervalSince1970))",
-                    "ui=\(guid)"
+                    "auth_time=\(Int(Date().timeIntervalSince1970 * 1000))",
+                    "ui=\(UUID().uuidString.uppercased())"
                 ].joined(separator: "&")
                 authReq.httpBody = formFields.data(using: .utf8)
 
-                if let authResp = try? await httpClient.send(
-                    authReq,
-                    category: .auth,
-                    endpointLabel: "oauth2.0/authorize"
-                ) {
-                    for (k, v) in authResp.cookies {
+                do {
+                    let (authResp, authCookies, visitedURLs) = try await httpClient.sendCollectingRedirects(
+                        authReq,
+                        initialCookies: collected,
+                        referer: "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1",
+                        userAgent: Self.userAgent,
+                        category: .auth,
+                        endpointLabel: "oauth2.0/authorize"
+                    )
+                    for (k, v) in authCookies where !v.isEmpty {
                         collected[k] = v
                     }
-                    if let finalQuery = authResp.finalURL?.query,
-                       let codeParam = extractQueryValue(named: "code", from: finalQuery),
-                       !codeParam.isEmpty {
+
+                    var candidateURLs = visitedURLs
+                    if let finalURL = authResp.finalURL {
+                        candidateURLs.append(finalURL)
+                    }
+                    if let location = authResp.headers["Location"] ?? authResp.headers["location"],
+                       let locURL = URL(string: location) {
+                        candidateURLs.append(locURL)
+                    }
+
+                    var foundCode: String?
+                    for candidate in candidateURLs {
+                        if let query = candidate.query,
+                           let code = extractQueryValue(named: "code", from: query),
+                           !code.isEmpty {
+                            foundCode = code
+                            break
+                        }
+                    }
+
+                    logger.info(
+                        category: .auth,
+                        "QQ oauth2.0/authorize completed",
+                        metadata: [
+                            "hasOAuthCode": foundCode == nil ? "false" : "true",
+                            "codeLen": "\(foundCode?.count ?? 0)",
+                            "redirectCount": "\(visitedURLs.count)"
+                        ]
+                    )
+
+                    if let codeParam = foundCode {
                         let loginModules: [String: Any] = [
                             "req_0": [
                                 "module": "QQConnectLogin.LoginServer",
@@ -688,26 +733,49 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                                 ]
                             ]
                         ]
-                        if let (loginJSON, loginResp) = try? await postGateway(
-                            modules: loginModules,
-                            endpointTag: "QQConnectLogin.QQLogin",
-                            useSignedEndpoint: false
-                        ) {
-                            for (k, v) in loginResp.cookies {
+                        do {
+                            let (loginJSON, loginResp) = try await postGateway(
+                                modules: loginModules,
+                                endpointTag: "QQConnectLogin.QQLogin",
+                                useSignedEndpoint: false,
+                                overrideCredentials: PlatformCredentials(platform: .qq, cookies: collected)
+                            )
+                            for (k, v) in loginResp.cookies where !v.isEmpty {
                                 collected[k] = v
                             }
                             if let req0 = loginJSON["req_0"] as? [String: Any],
                                let dataDict = req0["data"] as? [String: Any] {
-                                if let musicKey = dataDict["musickey"] as? String, !musicKey.isEmpty {
+                                let musicKey = dataDict["musickey"] as? String ?? ""
+                                if !musicKey.isEmpty {
                                     collected["qm_keyst"] = musicKey
                                     collected["qqmusic_key"] = musicKey
                                 }
                                 if let musicUin = stringifyID(dataDict["musicid"]) {
                                     collected["uin"] = musicUin
                                 }
+                                logger.info(
+                                    category: .auth,
+                                    "QQConnectLogin.QQLogin exchanged credentials",
+                                    metadata: [
+                                        "hasMusicKey": musicKey.isEmpty ? "false" : "true",
+                                        "hasMusicId": stringifyID(dataDict["musicid"]) == nil ? "false" : "true"
+                                    ]
+                                )
                             }
+                        } catch {
+                            logger.warn(
+                                category: .auth,
+                                "QQConnectLogin.QQLogin exchange failed",
+                                metadata: ["error": error.localizedDescription]
+                            )
                         }
                     }
+                } catch {
+                    logger.warn(
+                        category: .auth,
+                        "QQ oauth2.0/authorize request failed",
+                        metadata: ["error": error.localizedDescription]
+                    )
                 }
             }
         }
@@ -733,30 +801,39 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         }
     }
 
+    private func firstNonEmptyValue(forKeys keys: [String], in cookies: [String: String]) -> String? {
+        for key in keys {
+            if let value = cookies[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
     private func extractAuthContext(from credentials: PlatformCredentials) -> QQAuthContext {
         let cookies = credentials.cookies
-        let rawUin = cookies["uin"]
-            ?? cookies["o_cookie"]
-            ?? cookies["p_uin"]
-            ?? cookies["wxuin"]
-            ?? ""
+        let rawUin = firstNonEmptyValue(
+            forKeys: ["uin", "o_cookie", "p_uin", "wxuin", "superuin"],
+            in: cookies
+        ) ?? ""
 
         let normalizedUin = normalizeUin(rawUin)
         let numericUin = Int64(normalizedUin) ?? 0
 
-        let keyst = cookies["qm_keyst"]
-            ?? cookies["qqmusic_key"]
-            ?? cookies["p_skey"]
-            ?? cookies["skey"]
-            ?? ""
+        let keyst = firstNonEmptyValue(
+            forKeys: ["qm_keyst", "qqmusic_key", "p_skey", "skey"],
+            in: cookies
+        ) ?? ""
 
-        let gTkSource = cookies["qm_keyst"]
-            ?? cookies["qqmusic_key"]
-            ?? cookies["p_skey"]
-            ?? cookies["skey"]
-            ?? ""
+        let gTkSource = firstNonEmptyValue(
+            forKeys: ["qm_keyst", "qqmusic_key", "p_skey", "skey"],
+            in: cookies
+        ) ?? ""
         let gTk = gTkSource.isEmpty ? 5381 : QQMusicSigner.gTk(from: gTkSource)
-        let loginType = (cookies["wxuin"] != nil && cookies["uin"] == nil) ? 1 : 2
+        let hasWxUin = !(cookies["wxuin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasUin = !(cookies["uin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let loginType = (hasWxUin && !hasUin) ? 1 : 2
 
         return QQAuthContext(
             uin: normalizedUin,

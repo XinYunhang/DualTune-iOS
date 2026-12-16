@@ -1,0 +1,325 @@
+import Foundation
+
+/// Immutable HTTP response wrapper with extracted cookies and redacted diagnostic snippet.
+public struct HTTPResponse: Sendable {
+    public let statusCode: Int
+    public let data: Data
+    public let headers: [String: String]
+    public let cookies: [String: String]
+    public let durationMs: Int
+    public let finalURL: URL?
+
+    public init(
+        statusCode: Int,
+        data: Data,
+        headers: [String: String],
+        cookies: [String: String],
+        durationMs: Int,
+        finalURL: URL?
+    ) {
+        self.statusCode = statusCode
+        self.data = data
+        self.headers = headers
+        self.cookies = cookies
+        self.durationMs = durationMs
+        self.finalURL = finalURL
+    }
+
+    /// Returns the first 400 characters of UTF-8 text (or hex summary for binary bodies),
+    /// always scrubbed via `LogRedactor.redact`.
+    public var utf8Snippet400: String {
+        guard !data.isEmpty else { return "<empty>" }
+        if let text = String(data: data, encoding: .utf8) {
+            let normalized = text
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            return LogRedactor.redact(String(normalized.prefix(400)))
+        }
+        let hexPreview = data.prefix(64).map { String(format: "%02x", $0) }.joined()
+        return "<binary \(data.count) bytes hex=\(hexPreview)>"
+    }
+}
+
+/// Captures `Set-Cookie` headers across every HTTP redirect hop during QR login handshakes.
+private final class RedirectCookieCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var accumulatedCookies: [String: String]
+    private let referer: String?
+    private let userAgent: String
+
+    init(
+        initialCookies: [String: String],
+        referer: String?,
+        userAgent: String
+    ) {
+        self.accumulatedCookies = initialCookies
+        self.referer = referer
+        self.userAgent = userAgent
+    }
+
+    func mergeCookies(from response: HTTPURLResponse) {
+        let extracted = DirectHTTPClient.extractCookies(from: response)
+        guard !extracted.isEmpty else { return }
+        lock.lock()
+        for (key, value) in extracted {
+            accumulatedCookies[key] = value
+        }
+        lock.unlock()
+    }
+
+    func snapshotCookies() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulatedCookies
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        mergeCookies(from: response)
+        let currentCookies = snapshotCookies()
+
+        var nextRequest = request
+        nextRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let referer {
+            nextRequest.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        if !currentCookies.isEmpty {
+            let cookieHeader = currentCookies
+                .keys
+                .sorted()
+                .compactMap { key -> String? in
+                    guard let value = currentCookies[key], !key.isEmpty else { return nil }
+                    return "\(key)=\(value)"
+                }
+                .joined(separator: "; ")
+            nextRequest.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+
+        completionHandler(nextRequest)
+    }
+}
+
+/// Ephemeral direct HTTP client with strict cookie isolation (no shared `HTTPCookieStorage`)
+/// and standardized `PlaybackError` + `AppLogger` instrumentation.
+public final class DirectHTTPClient: @unchecked Sendable {
+    public static let shared = DirectHTTPClient()
+
+    private let session: URLSession
+    private let logger: AppLogger
+
+    public init(logger: AppLogger = .shared) {
+        self.logger = logger
+        self.session = URLSession(configuration: Self.makeEphemeralConfiguration())
+    }
+
+    private static func makeEphemeralConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        return config
+    }
+
+    public func send(
+        _ request: URLRequest,
+        category: LogCategory,
+        endpointLabel: String
+    ) async throws -> HTTPResponse {
+        let start = Date()
+        let method = request.httpMethod ?? "GET"
+
+        do {
+            let (data, urlResponse) = try await session.data(for: request)
+            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+
+            guard let httpResponse = urlResponse as? HTTPURLResponse else {
+                throw PlaybackError.networkUnavailable(detail: "非 HTTP 响应：\(endpointLabel)")
+            }
+
+            let headers = Self.normalizeHeaders(httpResponse)
+            let cookies = Self.extractCookies(from: httpResponse)
+            let wrapped = HTTPResponse(
+                statusCode: httpResponse.statusCode,
+                data: data,
+                headers: headers,
+                cookies: cookies,
+                durationMs: durationMs,
+                finalURL: httpResponse.url
+            )
+
+            if !(200...299).contains(httpResponse.statusCode) {
+                logger.logNetwork(
+                    category: category,
+                    method: method,
+                    endpoint: endpointLabel,
+                    statusCode: httpResponse.statusCode,
+                    durationMs: durationMs,
+                    message: "HTTP error response",
+                    responseSnippet: wrapped.utf8Snippet400
+                )
+                throw PlaybackError.httpError(
+                    statusCode: httpResponse.statusCode,
+                    endpoint: endpointLabel,
+                    bodySnippet: wrapped.utf8Snippet400
+                )
+            }
+
+            logger.debug(
+                category: category,
+                "HTTP \(method) \(endpointLabel) -> \(httpResponse.statusCode)",
+                metadata: [
+                    "http": "\(httpResponse.statusCode)",
+                    "durationMs": "\(durationMs)",
+                    "bytes": "\(data.count)"
+                ]
+            )
+            return wrapped
+        } catch let error as PlaybackError {
+            throw error
+        } catch let urlError as URLError {
+            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+            logger.logNetwork(
+                category: category,
+                method: method,
+                endpoint: endpointLabel,
+                statusCode: nil,
+                durationMs: durationMs,
+                message: "URLError (\(urlError.errorCode)): \(urlError.localizedDescription)"
+            )
+            throw mapURLError(urlError, endpoint: endpointLabel)
+        } catch {
+            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+            logger.logNetwork(
+                category: category,
+                method: method,
+                endpoint: endpointLabel,
+                statusCode: nil,
+                durationMs: durationMs,
+                message: "Request failed: \(error.localizedDescription)"
+            )
+            throw PlaybackError.networkUnavailable(detail: error.localizedDescription)
+        }
+    }
+
+    /// Follows HTTP redirects while accumulating all `Set-Cookie` headers across intermediate hops.
+    public func followRedirectsCollectingCookies(
+        startingAt url: URL,
+        initialCookies: [String: String] = [:],
+        referer: String? = nil,
+        userAgent: String,
+        category: LogCategory,
+        endpointLabel: String
+    ) async throws -> (finalResponse: HTTPResponse, accumulatedCookies: [String: String]) {
+        let start = Date()
+        let collector = RedirectCookieCollector(
+            initialCookies: initialCookies,
+            referer: referer,
+            userAgent: userAgent
+        )
+        let redirectSession = URLSession(
+            configuration: Self.makeEphemeralConfiguration(),
+            delegate: collector,
+            delegateQueue: nil
+        )
+        defer { redirectSession.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let referer {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        if !initialCookies.isEmpty {
+            let header = initialCookies.keys.sorted().compactMap { key -> String? in
+                guard let value = initialCookies[key] else { return nil }
+                return "\(key)=\(value)"
+            }.joined(separator: "; ")
+            request.setValue(header, forHTTPHeaderField: "Cookie")
+        }
+
+        do {
+            let (data, urlResponse) = try await redirectSession.data(for: request)
+            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+
+            guard let httpResponse = urlResponse as? HTTPURLResponse else {
+                throw PlaybackError.networkUnavailable(detail: "非 HTTP 重定向响应：\(endpointLabel)")
+            }
+
+            collector.mergeCookies(from: httpResponse)
+            let allCookies = collector.snapshotCookies()
+            let wrapped = HTTPResponse(
+                statusCode: httpResponse.statusCode,
+                data: data,
+                headers: Self.normalizeHeaders(httpResponse),
+                cookies: allCookies,
+                durationMs: durationMs,
+                finalURL: httpResponse.url
+            )
+
+            logger.info(
+                category: category,
+                "Completed redirect cookie chain for \(endpointLabel)",
+                metadata: [
+                    "http": "\(httpResponse.statusCode)",
+                    "durationMs": "\(durationMs)",
+                    "cookieCount": "\(allCookies.count)"
+                ]
+            )
+            return (wrapped, allCookies)
+        } catch let error as PlaybackError {
+            throw error
+        } catch let urlError as URLError {
+            throw mapURLError(urlError, endpoint: endpointLabel)
+        } catch {
+            throw PlaybackError.networkUnavailable(detail: error.localizedDescription)
+        }
+    }
+
+    public static func extractCookies(from response: HTTPURLResponse) -> [String: String] {
+        var stringHeaders: [String: String] = [:]
+        for (rawKey, rawValue) in response.allHeaderFields {
+            if let key = rawKey as? String, let value = rawValue as? String {
+                stringHeaders[key] = value
+            }
+        }
+        guard let url = response.url else { return [:] }
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
+        var result: [String: String] = [:]
+        for cookie in parsed where !cookie.name.isEmpty {
+            result[cookie.name] = cookie.value
+        }
+        return result
+    }
+
+    private static func normalizeHeaders(_ response: HTTPURLResponse) -> [String: String] {
+        var headers: [String: String] = [:]
+        for (rawKey, rawValue) in response.allHeaderFields {
+            if let key = rawKey as? String, let value = rawValue as? String {
+                headers[key] = value
+            }
+        }
+        return headers
+    }
+
+    private func mapURLError(_ error: URLError, endpoint: String) -> PlaybackError {
+        switch error.code {
+        case .timedOut:
+            return .networkTimeout(endpoint: endpoint)
+        case .notConnectedToInternet,
+             .networkConnectionLost,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .dnsLookupFailed:
+            return .networkUnavailable(detail: error.localizedDescription)
+        default:
+            return .networkUnavailable(detail: "URLError(\(error.errorCode)): \(error.localizedDescription)")
+        }
+    }
+}

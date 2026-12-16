@@ -1,0 +1,310 @@
+import SwiftUI
+
+/// Minimal playback control sheet with interactive seek bar, stream diagnostics, and sleep timer presets.
+struct MiniPlayerSheetView: View {
+    @Bindable var coordinator: AppCoordinator
+    @ObservedObject var audioEngine: StreamAudioEngine
+    @ObservedObject var sleepTimer: SleepTimerManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isScrubbing = false
+    @State private var scrubTime: TimeInterval = 0
+
+    private var snapshot: PlaybackSnapshot {
+        audioEngine.snapshot
+    }
+
+    private var displayedTime: TimeInterval {
+        isScrubbing ? scrubTime : snapshot.currentTime
+    }
+
+    private var totalDuration: TimeInterval {
+        max(1, snapshot.duration > 0 ? snapshot.duration : (snapshot.currentTrack?.duration ?? 1))
+    }
+
+    private var isTrialStream: Bool {
+        snapshot.currentStream?.isTrial == true || snapshot.currentTrack?.isTrial == true
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    trackHeaderSection
+                    trialOrErrorBannerSection
+                    progressSection
+                    transportSection
+                    Divider()
+                    sleepTimerSection
+                    if let stream = snapshot.currentStream {
+                        Divider()
+                        streamDiagnosticsSection(stream)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("正在播放")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    private var trackHeaderSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if let track = snapshot.currentTrack {
+                    Text(track.platform.displayName)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(track.platform == .netease ? Color.red.opacity(0.15) : Color.green.opacity(0.15))
+                        .foregroundStyle(track.platform == .netease ? .red : .green)
+                        .clipShape(Capsule())
+                }
+
+                if let stream = snapshot.currentStream {
+                    Text(stream.quality.displayLabel)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.15))
+                        .clipShape(Capsule())
+                }
+
+                Text(snapshot.status.statusLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(snapshot.currentTrack?.title ?? "未选择歌曲")
+                .font(.title3.bold())
+                .lineLimit(2)
+
+            Text(snapshot.currentTrack?.artistDisplay ?? "-")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            if let album = snapshot.currentTrack?.album, !album.isEmpty {
+                Text("专辑：\(album)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trialOrErrorBannerSection: some View {
+        if isTrialStream {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("当前返回的是 30 秒试听流。如需完整曲目，请检查对应平台 VIP 登录态或重新导入 Cookie。")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.14))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+
+        if case let .failed(_, error) = snapshot.status {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(error.shortCode) · \(error.localizedDescription)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
+                if let suggestion = error.recoverySuggestion {
+                    Text(suggestion)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private var progressSection: some View {
+        VStack(spacing: 6) {
+            Slider(
+                value: Binding(
+                    get: { min(displayedTime, totalDuration) },
+                    set: { newValue in
+                        scrubTime = newValue
+                    }
+                ),
+                in: 0...totalDuration,
+                onEditingChanged: { editing in
+                    isScrubbing = editing
+                    if !editing {
+                        audioEngine.seek(to: scrubTime)
+                    } else {
+                        scrubTime = snapshot.currentTime
+                    }
+                }
+            )
+            .disabled(snapshot.currentTrack == nil)
+
+            HStack {
+                Text(formatTime(displayedTime))
+                Spacer()
+                if snapshot.bufferedTime > 0 {
+                    Text("缓冲 \(formatTime(snapshot.bufferedTime))")
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Text(formatTime(snapshot.duration > 0 ? snapshot.duration : (snapshot.currentTrack?.duration ?? 0)))
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var transportSection: some View {
+        HStack(spacing: 24) {
+            Button {
+                let modes = PlaybackQueueMode.allCases
+                if let idx = modes.firstIndex(of: snapshot.queueMode) {
+                    let nextMode = modes[(idx + 1) % modes.count]
+                    audioEngine.setQueueMode(nextMode)
+                }
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: queueModeIcon(snapshot.queueMode))
+                        .font(.body)
+                    Text(snapshot.queueMode.displayName)
+                        .font(.caption2)
+                }
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                audioEngine.previous()
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.title2)
+            }
+            .disabled(snapshot.queue.isEmpty)
+
+            Button {
+                audioEngine.togglePlayPause()
+            } label: {
+                if snapshot.status.isBusyLoading {
+                    ProgressView()
+                        .frame(width: 48, height: 48)
+                } else {
+                    Image(systemName: snapshot.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 48))
+                }
+            }
+            .disabled(snapshot.currentTrack == nil && snapshot.queue.isEmpty)
+
+            Button {
+                audioEngine.next()
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.title2)
+            }
+            .disabled(snapshot.queue.isEmpty)
+
+            Spacer()
+
+            Text("队列 \(snapshot.queue.count)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sleepTimerSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("定时关闭（末 15 秒平滑淡出）", systemImage: "moon.zzz")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if sleepTimer.isActive {
+                    Text(sleepTimer.formattedRemaining ?? sleepTimer.activeOption.displayTitle)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.indigo)
+                }
+            }
+
+            if sleepTimer.isFadingOut {
+                Text("正在执行最后 15 秒对数音量淡出（当前音量 \(Int(snapshot.volume * 100))%），暂停后将自动恢复正常音量。")
+                    .font(.caption)
+                    .foregroundStyle(.indigo)
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
+                timerOptionButton(.off)
+                ForEach(SleepTimerOption.presets) { option in
+                    timerOptionButton(option)
+                }
+            }
+        }
+    }
+
+    private func timerOptionButton(_ option: SleepTimerOption) -> some View {
+        let isSelected = sleepTimer.activeOption == option
+        return Button {
+            if option == .off {
+                sleepTimer.cancel()
+            } else {
+                sleepTimer.start(option: option)
+            }
+        } label: {
+            Text(option.displayTitle)
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(isSelected ? Color.indigo.opacity(0.2) : Color.secondary.opacity(0.12))
+                .foregroundStyle(isSelected ? .indigo : .primary)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func streamDiagnosticsSection(_ stream: PlayableStream) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("直链诊断信息")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Group {
+                Text("CDN 域名：\(stream.hostForLogging)")
+                Text("音质：\(stream.quality.displayLabel) · 码率：\(stream.bitrateKbps.map { "\($0) kbps" } ?? "-") · 格式：\(stream.fileExtension ?? "-")")
+                Text("透传请求头：\(stream.requestHeaders.keys.sorted().joined(separator: ", "))")
+            }
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func queueModeIcon(_ mode: PlaybackQueueMode) -> String {
+        switch mode {
+        case .sequential:
+            return "repeat"
+        case .repeatOne:
+            return "repeat.1"
+        case .shuffle:
+            return "shuffle"
+        }
+    }
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
+        let total = Int(seconds.rounded(.down))
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}

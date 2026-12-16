@@ -1,0 +1,82 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect and select latest Xcode 26
+        run: |
+          set -euo pipefail
+          echo "Available Xcode installations:"
+          ls -ld /Applications/Xcode*.app || true
+
+          shopt -s nullglob
+          candidates=()
+          for app in /Applications/Xcode*.app; do
+            ver_line=$("$app/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n 1 || true)
+            echo "Found $app -> $ver_line"
+            if [[ "$ver_line" == *"Xcode 26"* ]]; then
+              ver_num="${ver_line#Xcode }"
+              candidates+=("${ver_num}|${app}")
+            fi
+          done
+
+          if [ ${#candidates[@]} -eq 0 ]; then
+            echo "::warning::No explicit Xcode 26 matched; checking current xcode-select path"
+            xcodebuild -version
+          else
+            selected=$(printf '%s\n' "${candidates[@]}" | sort -t'|' -k1,1 -V | tail -n 1 | cut -d'|' -f2)
+            echo "Selecting latest Xcode 26: $selected"
+            sudo xcode-select -s "$selected/Contents/Developer"
+            xcodebuild -version
+          fi
+
+      - name: Install XcodeGen and generate project
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate
+          test -f "DualTune.xcodeproj/xcshareddata/xcschemes/DualTune.xcscheme"
+
+      - name: Build unsigned Release app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project DualTune.xcodeproj \
+            -scheme DualTune \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package DualTune-unsigned.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/DualTune.app"
+          test -d "$APP_PATH"
+          rm -rf Payload DualTune-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/DualTune.app
+          zip -qry DualTune-unsigned.ipa Payload
+          ls -lh DualTune-unsigned.ipa
+
+      - name: Upload DualTune-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualTune-unsigned-ipa
+          path: DualTune-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error

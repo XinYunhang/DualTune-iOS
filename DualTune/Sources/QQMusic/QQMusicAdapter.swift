@@ -1,22 +1,27 @@
 import Foundation
 
-/// Direct pure-Swift QQ Music adapter using native `zzc` signing (`u.y.qq.com/cgi-bin/musics.fcg`),
-/// `ptlogin2` QR login, and first-class manual Cookie import.
+/// Direct pure-Swift QQ Music adapter aligned 1:1 with `Timingyyds/folia-android/src/audioNative/qq.ts`:
+/// - Direct `https://u.y.qq.com/cgi-bin/musicu.fcg` Android/yqq protocol (`UrlGetVkey`, `DoSearchForQQMusicLite`, `GetLoginUserInfo`)
+/// - `ptlogin2` 5-step HTTP QR login + OAuth2 `authorize` -> `QQConnectLogin.LoginServer.QQLogin`
+/// - First-class manual Cookie import (`uin`/`qqmusic_uin`/`o_cookie`/`p_uin`/`wxuin` + `qm_keyst`/`qqmusic_key`)
 public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
     public let platform: MusicPlatform = .qq
 
-    private static let signedGatewayURL = "https://u.y.qq.com/cgi-bin/musics.fcg"
-    private static let unsignedGatewayURL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+    private static let musicuEndpoint = "https://u.y.qq.com/cgi-bin/musicu.fcg"
     private static let profileURL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?format=json&cid=205360838&reqfrom=1&reqtype=0"
 
-    private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private static let qqAndroidUA = "QQMusic 14090008(android 10)"
+    private static let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     private static let referer = "https://y.qq.com/"
-    private static let origin = "https://y.qq.com"
+
+    private static let ptAid = "716027609"
+    private static let ptDaid = "383"
+    private static let pt3rdAid = "100497308"
+    private static let ptU1 = "https://graph.qq.com/oauth2.0/login_jump"
 
     private let httpClient: DirectHTTPClient
     private let keychain: KeychainStore
     private let logger: AppLogger
-    private let guid: String
 
     public init(
         httpClient: DirectHTTPClient = .shared,
@@ -26,7 +31,6 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         self.httpClient = httpClient
         self.keychain = keychain
         self.logger = logger
-        self.guid = Self.resolveOrCreateGUID()
     }
 
     // MARK: - Auth
@@ -41,16 +45,89 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             return .loggedOut
         }
 
+        // Primary check aligned with `audioNative/qq.ts`: `music.UserInfo.userInfoServer.GetLoginUserInfo`.
+        do {
+            let (json, response) = try await postMusicu(
+                req: [
+                    "module": "music.UserInfo.userInfoServer",
+                    "method": "GetLoginUserInfo",
+                    "param": [:] as [String: Any]
+                ],
+                endpointTag: "GetLoginUserInfo"
+            )
+
+            let req0 = json["req_0"] as? [String: Any]
+            let req0Code = req0.flatMap { intValue($0["code"]) } ?? 0
+            if req0Code == 1000 || req0Code == 10006 {
+                logger.warn(
+                    category: .auth,
+                    "QQ GetLoginUserInfo indicated expired credentials",
+                    metadata: ["bizCode": "\(req0Code)", "snippet": response.utf8Snippet400]
+                )
+                return .expired(reason: "Cookie 已失效 (code=\(req0Code))")
+            }
+
+            let dataDict = req0?["data"] as? [String: Any]
+            let profile = (dataDict?["profile"] as? [String: Any]) ?? dataDict
+            if let profile,
+               let nickname = firstNonEmptyString(in: profile, keys: ["nick", "nickname", "name"]) {
+                let avatarURL = secureURL(from: firstNonEmptyString(in: profile, keys: ["logo", "headpic", "avatarUrl", "avatar"]))
+                let (isVIP, vipLabel) = parseVIPStatus(from: profile)
+
+                let account = UserAccount(
+                    platform: .qq,
+                    userId: ctx.uin,
+                    nickname: nickname,
+                    avatarURL: avatarURL,
+                    isVIP: isVIP,
+                    vipLabel: vipLabel
+                )
+                logger.info(
+                    category: .auth,
+                    "Verified QQ Music session via GetLoginUserInfo",
+                    metadata: [
+                        "uin": LogRedactor.maskSecret(ctx.uin),
+                        "nickname": nickname,
+                        "isVIP": isVIP ? "true" : "false"
+                    ]
+                )
+                return .authenticated(account)
+            }
+        } catch let error as PlaybackError {
+            if case .cookieExpired = error {
+                return .expired(reason: error.localizedDescription)
+            }
+            logger.debug(
+                category: .auth,
+                "GetLoginUserInfo fallback to homepage profile check",
+                metadata: ["error": error.localizedDescription]
+            )
+        } catch {
+            logger.debug(
+                category: .auth,
+                "GetLoginUserInfo error; falling back to homepage profile",
+                metadata: ["error": error.localizedDescription]
+            )
+        }
+
+        // Secondary fallback: `fcg_get_profile_homepage.fcg`.
+        return await checkAuthStatusViaHomepage(credentials: credentials, ctx: ctx)
+    }
+
+    private func checkAuthStatusViaHomepage(
+        credentials: PlatformCredentials,
+        ctx: QQAuthContext
+    ) async -> AuthStatus {
         guard let url = URL(string: Self.profileURL) else {
             return .expired(reason: "无效校验地址")
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
         request.setValue(Self.referer, forHTTPHeaderField: "Referer")
-        request.setValue(Self.origin, forHTTPHeaderField: "Origin")
-        request.setValue(credentials.cookieHeaderString, forHTTPHeaderField: "Cookie")
+        request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        request.setValue(canonicalCookieHeader(credentials: credentials, ctx: ctx), forHTTPHeaderField: "Cookie")
 
         do {
             let response = try await httpClient.send(
@@ -60,11 +137,6 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             )
 
             guard let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any] else {
-                logger.warn(
-                    category: .qqMusic,
-                    "QQ profile response is not JSON",
-                    metadata: ["snippet": response.utf8Snippet400]
-                )
                 return .expired(reason: "账号校验响应格式异常")
             }
 
@@ -86,8 +158,6 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                     "QQ profile check unexpected business code",
                     metadata: ["bizCode": "\(code)", "snippet": response.utf8Snippet400]
                 )
-                // WeChat-linked cookies (`wxuin` + `qm_keyst`) sometimes omit web homepage profile;
-                // treat valid `qm_keyst`/`qqmusic_key` as usable if not explicitly 1000.
                 if !ctx.keyst.isEmpty && code != 1000 {
                     return .authenticated(
                         UserAccount(
@@ -137,14 +207,15 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
 
     public func generateLoginQRCode() async throws -> QRLoginSession {
         let rand = String(format: "%.16f", Double.random(in: 0..<1))
-        let qrURLString = "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=\(rand)&daid=383&pt_3rd_aid=100497308"
+        let encodedU1 = Self.ptU1.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? Self.ptU1
+        let qrURLString = "https://xui.ptlogin2.qq.com/ssl/ptqrshow?appid=\(Self.ptAid)&e=2&l=M&s=3&d=72&v=4&t=\(rand)&daid=\(Self.ptDaid)&pt_3rd_aid=\(Self.pt3rdAid)&u1=\(encodedU1)"
         guard let url = URL(string: qrURLString) else {
             throw PlaybackError.unknown("Invalid QQ ptqrshow URL")
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
         request.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
 
         let response = try await httpClient.send(
@@ -199,7 +270,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         }
 
         let actionTs = Int(Date().timeIntervalSince1970 * 1000)
-        let pollURLString = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken=\(ptqrtoken)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(actionTs)&js_ver=24030715&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&has_onekey=1"
+        let pollURLString = "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken=\(ptqrtoken)&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-\(actionTs)&js_ver=23111510&js_type=1&login_sig=&pt_uistyle=40&aid=\(Self.ptAid)&daid=\(Self.ptDaid)&pt_3rd_aid=\(Self.pt3rdAid)"
 
         guard let pollURL = URL(string: pollURLString) else {
             throw PlaybackError.unknown("Invalid QQ ptqrlogin URL")
@@ -207,7 +278,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
 
         var request = URLRequest(url: pollURL)
         request.httpMethod = "GET"
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
         request.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue("qrsig=\(qrsig)", forHTTPHeaderField: "Cookie")
 
@@ -296,7 +367,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         guard ctx.hasUserIdentifier else {
             throw PlaybackError.invalidCookieFormat(
                 platform: .qq,
-                detail: "缺少用户标识字段（需包含 uin / o_cookie / p_uin / wxuin）"
+                detail: "缺少用户标识字段（需包含 uin / qqmusic_uin / o_cookie / p_uin / wxuin）"
             )
         }
 
@@ -307,14 +378,25 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             )
         }
 
-        try keychain.saveCredentials(parsed)
+        var normalizedCookies = parsed.cookies
+        normalizedCookies["uin"] = ctx.uin
+        normalizedCookies["qqmusic_uin"] = ctx.uin
+        normalizedCookies["qm_keyst"] = ctx.keyst
+        normalizedCookies["qqmusic_key"] = ctx.keyst
+
+        let canonicalCredentials = PlatformCredentials(
+            platform: .qq,
+            cookies: normalizedCookies,
+            updatedAt: Date()
+        )
+        try keychain.saveCredentials(canonicalCredentials)
         logger.info(
             category: .auth,
             "Imported manual QQ Music Cookie",
             metadata: [
                 "uin": LogRedactor.maskSecret(ctx.uin),
                 "keyst": LogRedactor.maskSecret(ctx.keyst),
-                "cookieCount": "\(parsed.cookies.count)"
+                "cookieCount": "\(canonicalCredentials.cookies.count)"
             ]
         )
     }
@@ -324,44 +406,77 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         logger.info(category: .auth, "Logged out of QQ Music")
     }
 
-    // MARK: - Search & VIP Vkey Resolution
+    // MARK: - Search & VIP Vkey Resolution (`audioNative/qq.ts` 1:1)
 
     public func search(keyword: String, limit: Int) async throws -> [Track] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         let clampedLimit = max(1, min(limit, 50))
-        let modules: [String: Any] = [
-            "req_0": [
-                "module": "music.search.SearchCgiService",
-                "method": "DoSearchForQQMusicDesktop",
-                "param": [
-                    "remoteplace": "txt.yqq.song",
-                    "searchid": "\(Int(Date().timeIntervalSince1970 * 1000))",
-                    "search_type": 0,
-                    "query": trimmed,
-                    "page_num": 1,
-                    "num_per_page": clampedLimit
-                ]
+        let searchId = "\(Int(Date().timeIntervalSince1970 * 1000))\(Int.random(in: 0..<1000))"
+
+        // 1:1 with `audioNative/qq.ts` lines 712-725:
+        // `DoSearchForQQMusicLite` with `search_type: 7` and `tmeAppID: 'qqmusic'`.
+        let req: [String: Any] = [
+            "module": "music.search.SearchCgiService",
+            "method": "DoSearchForQQMusicLite",
+            "param": [
+                "search_id": searchId,
+                "remoteplace": "search.android.keyboard",
+                "query": trimmed,
+                "search_type": 7,
+                "num_per_page": clampedLimit,
+                "page_num": 1,
+                "highlight": 0,
+                "nqc_flag": 0,
+                "page_id": 1,
+                "grp": 1
             ]
         ]
 
-        let (json, response) = try await postGateway(modules: modules, endpointTag: "DoSearchForQQMusicDesktop")
+        let commOverride: [String: Any] = [
+            "ct": 11,
+            "cv": "1003006",
+            "v": "1003006",
+            "tmeAppID": "qqmusic",
+            "nettype": "NETWORK_WIFI",
+            "udid": "0",
+            "uid": "0"
+        ]
+
+        let (json, response) = try await postMusicu(
+            req: req,
+            endpointTag: "DoSearchForQQMusicLite",
+            commOverride: commOverride
+        )
 
         guard let req0 = json["req_0"] as? [String: Any],
               let dataDict = req0["data"] as? [String: Any],
-              let bodyDict = dataDict["body"] as? [String: Any],
-              let songDict = bodyDict["song"] as? [String: Any],
-              let list = songDict["list"] as? [[String: Any]] else {
+              let bodyDict = dataDict["body"] as? [String: Any] else {
             logger.warn(
                 category: .qqMusic,
-                "QQ search response missing req_0.data.body.song.list",
+                "QQ search response missing req_0.data.body",
                 metadata: ["snippet": response.utf8Snippet400]
             )
             return []
         }
 
-        let tracks = list.compactMap(parseSearchSong)
+        let itemList: [[String: Any]]
+        if let items = bodyDict["item_song"] as? [[String: Any]] {
+            itemList = items
+        } else if let songDict = bodyDict["song"] as? [String: Any],
+                  let list = songDict["list"] as? [[String: Any]] {
+            itemList = list
+        } else {
+            logger.warn(
+                category: .qqMusic,
+                "QQ search response missing body.item_song and body.song.list",
+                metadata: ["snippet": response.utf8Snippet400]
+            )
+            return []
+        }
+
+        let tracks = itemList.compactMap(parseSearchSong)
         logger.info(
             category: .qqMusic,
             "QQ Music search completed",
@@ -375,43 +490,61 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             throw PlaybackError.unsupportedSource("QQMusicAdapter cannot resolve \(track.platform.shortTag)")
         }
 
-        let songMid = track.rawId
-        let mediaMid = track.adapterOpaqueMeta["media_mid"] ?? songMid
+        let songMid = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var mediaMid = track.adapterOpaqueMeta["media_mid"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // 1:1 with `audioNative/qq.ts` lines 836-850:
+        // If `media_mid` is missing, query `music.pf_song_detail_svr.get_song_detail_yqq` first.
+        if mediaMid.isEmpty {
+            mediaMid = await fetchMediaMid(for: songMid) ?? ""
+        }
+        if mediaMid.isEmpty {
+            mediaMid = songMid
+        }
+
         let credentials = keychain.loadCredentials(for: .qq)
         let ctx = credentials.map(extractAuthContext(from:))
 
-        // Build quality priority chain from FLAC -> 320k MP3 -> 128k MP3 -> 128k M4A.
-        var candidates: [(filename: String, quality: AudioQuality, ext: String, kbps: Int)] = []
+        var candidates: [(filename: String, quality: AudioQuality, ext: String, kbps: Int, isPreview: Bool)] = []
         if track.adapterOpaqueMeta["size_flac"] != "0" {
-            candidates.append(("F000\(mediaMid).flac", .lossless, "flac", 950))
+            candidates.append(("F000\(mediaMid).flac", .lossless, "flac", 950, false))
         }
         if track.adapterOpaqueMeta["size_320mp3"] != "0" {
-            candidates.append(("M800\(mediaMid).mp3", .exhigh, "mp3", 320))
+            candidates.append(("M800\(mediaMid).mp3", .exhigh, "mp3", 320, false))
         }
-        candidates.append(("M500\(mediaMid).mp3", .standard, "mp3", 128))
-        candidates.append(("C400\(mediaMid).m4a", .standard, "m4a", 128))
+        candidates.append(("M500\(mediaMid).mp3", .standard, "mp3", 128, false))
+        candidates.append(("RS02\(mediaMid).mp3", .trial, "mp3", 128, true))
 
         var lastSnippet = ""
         var lastResultCode: Int?
+        var lastSubcode: Int?
 
         for candidate in candidates {
-            let modules: [String: Any] = [
-                "req_0": [
-                    "module": "music.vkey.GetVkey",
-                    "method": "CgiGetVkey",
-                    "param": [
-                        "guid": guid,
-                        "songmid": [songMid],
-                        "filename": [candidate.filename],
-                        "songtype": [0],
-                        "uin": ctx?.uin ?? "0",
-                        "loginflag": (ctx?.hasMinimumSession == true) ? 1 : 0,
-                        "platform": "20"
-                    ]
+            // 1:1 with `audioNative/qq.ts` lines 856-868:
+            // `music.vkey.GetVkey.UrlGetVkey` on `musicu.fcg` with `commOverride: { ct: 24, cv: 0, format: 'json' }`.
+            let req: [String: Any] = [
+                "module": "music.vkey.GetVkey",
+                "method": "UrlGetVkey",
+                "param": [
+                    "filename": [candidate.filename],
+                    "guid": Self.randomLowerHex(bytes: 16),
+                    "songmid": [songMid],
+                    "songtype": [0],
+                    "uin": ctx?.uin ?? "0",
+                    "loginflag": 1,
+                    "platform": "20"
                 ]
             ]
 
-            let (json, response) = try await postGateway(modules: modules, endpointTag: "CgiGetVkey")
+            let (json, response) = try await postMusicu(
+                req: req,
+                endpointTag: "UrlGetVkey",
+                commOverride: [
+                    "ct": 24,
+                    "cv": 0,
+                    "format": "json"
+                ]
+            )
             lastSnippet = response.utf8Snippet400
 
             guard let req0 = json["req_0"] as? [String: Any],
@@ -420,45 +553,42 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                   let firstInfo = midurlinfo.first else {
                 logger.warn(
                     category: .qqMusic,
-                    "QQ CgiGetVkey returned empty midurlinfo",
+                    "QQ UrlGetVkey returned empty midurlinfo",
                     metadata: ["filename": candidate.filename, "snippet": lastSnippet]
                 )
                 continue
             }
 
             lastResultCode = intValue(firstInfo["result"])
+            lastSubcode = intValue(firstInfo["subcode"])
             let purl = (firstInfo["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
             guard !purl.isEmpty else {
                 logger.warn(
                     category: .qqMusic,
-                    "QQ CgiGetVkey returned empty purl for candidate",
+                    "QQ UrlGetVkey returned empty purl for candidate",
                     metadata: [
                         "trackId": track.id,
                         "filename": candidate.filename,
                         "result": lastResultCode.map(String.init) ?? "-",
+                        "subcode": lastSubcode.map(String.init) ?? "-",
                         "snippet": lastSnippet
                     ]
                 )
                 continue
             }
 
-            let sipList = (dataDict["sip"] as? [String])?.filter { !$0.isEmpty } ?? []
-            let sipHost = sipList.first(where: { $0.hasPrefix("https://") })
-                ?? sipList.first
-                ?? "https://ws.stream.qqmusic.qq.com/"
-
-            let normalizedSip = sipHost.hasSuffix("/") ? sipHost : (sipHost + "/")
-            let normalizedPurl = purl.hasPrefix("/") ? String(purl.dropFirst()) : purl
-            guard let streamURL = URL(string: normalizedSip + normalizedPurl) else {
+            guard let streamURL = buildStreamURL(from: purl, sipList: dataDict["sip"] as? [String]) else {
                 continue
             }
 
-            // QQ trial clips typically arrive under `RS02...` / `RS01...` filename prefixes.
-            let isTrial = purl.uppercased().contains("RS02") || purl.uppercased().contains("RS01")
+            let isTrial = candidate.isPreview
+                || purl.uppercased().contains("RS02")
+                || purl.uppercased().contains("RS01")
             if isTrial {
                 logger.warn(
                     category: .qqMusic,
-                    "QQ CgiGetVkey returned trial preview stream",
+                    "QQ UrlGetVkey returned trial preview stream",
                     metadata: ["trackId": track.id, "filename": candidate.filename]
                 )
             }
@@ -473,7 +603,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                 fileExtension: candidate.ext,
                 expiresAt: Date().addingTimeInterval(3600),
                 requestHeaders: [
-                    "User-Agent": Self.userAgent,
+                    "User-Agent": Self.webUA,
                     "Referer": Self.referer
                 ]
             )
@@ -481,10 +611,11 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
 
         logger.error(
             category: .qqMusic,
-            "QQ CgiGetVkey produced empty purl across all quality candidates",
+            "QQ UrlGetVkey produced empty purl across all quality candidates",
             metadata: [
                 "trackId": track.id,
                 "result": lastResultCode.map(String.init) ?? "-",
+                "subcode": lastSubcode.map(String.init) ?? "-",
                 "hasSession": (ctx?.hasMinimumSession == true) ? "true" : "false",
                 "snippet": lastSnippet
             ]
@@ -499,68 +630,126 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         throw PlaybackError.noCopyright(platform: .qq, trackTitle: track.title)
     }
 
-    // MARK: - Unified Gateway & OAuth Helpers
+    private func fetchMediaMid(for songMid: String) async -> String? {
+        do {
+            let (json, _) = try await postMusicu(
+                req: [
+                    "module": "music.pf_song_detail_svr",
+                    "method": "get_song_detail_yqq",
+                    "param": [
+                        "song_type": 0,
+                        "song_mid": songMid
+                    ]
+                ],
+                endpointTag: "get_song_detail_yqq"
+            )
+            let req0 = json["req_0"] as? [String: Any]
+            let dataDict = req0?["data"] as? [String: Any]
+            let trackInfo = dataDict?["track_info"] as? [String: Any]
+            let fileDict = trackInfo?["file"] as? [String: Any]
+            let fetched = (fileDict?["media_mid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (fetched?.isEmpty == false) ? fetched : nil
+        } catch {
+            logger.debug(
+                category: .qqMusic,
+                "Failed to fetch song detail for media_mid fallback",
+                metadata: ["songmid": songMid, "error": error.localizedDescription]
+            )
+            return nil
+        }
+    }
 
-    private func postGateway(
-        modules: [String: Any],
+    /// Resolves `purl` into an HTTPS stream URL matching `audioNative/qq.ts` lines 872-875.
+    private func buildStreamURL(from purl: String, sipList: [String]?) -> URL? {
+        let rawURLString: String
+        if purl.hasPrefix("http://") || purl.hasPrefix("https://") {
+            rawURLString = purl
+        } else if Self.startsWithDomainHost(purl) {
+            rawURLString = "https://" + purl
+        } else {
+            let cleanSips = (sipList ?? []).filter { !$0.isEmpty }
+            let chosenSip = cleanSips.first(where: { $0.hasPrefix("https://") })
+                ?? cleanSips.first
+                ?? "https://isure.stream.qqmusic.qq.com/"
+            let normalizedSip = chosenSip.hasSuffix("/") ? chosenSip : (chosenSip + "/")
+            let normalizedPurl = purl.hasPrefix("/") ? String(purl.dropFirst()) : purl
+            rawURLString = normalizedSip + normalizedPurl
+        }
+
+        return secureURL(from: rawURLString)
+    }
+
+    // MARK: - Unified `musicu.fcg` Transport (`audioNative/qq.ts` lines 90-124)
+
+    private func postMusicu(
+        req: [String: Any],
         endpointTag: String,
-        useSignedEndpoint: Bool = true,
-        overrideCredentials: PlatformCredentials? = nil
+        commOverride: [String: Any] = [:],
+        overrideCredentials: PlatformCredentials? = nil,
+        forceAnonymous: Bool = false
     ) async throws -> (json: [String: Any], response: HTTPResponse) {
         let start = Date()
-        let credentials = overrideCredentials ?? keychain.loadCredentials(for: .qq)
+        let credentials = forceAnonymous ? nil : (overrideCredentials ?? keychain.loadCredentials(for: .qq))
         let ctx = credentials.map(extractAuthContext(from:))
+        let isAuthenticated = (ctx?.hasMinimumSession == true) && !forceAnonymous
 
-        var comm: [String: Any] = [
-            "ct": 24,
-            "cv": 0,
-            "format": "json",
-            "inCharset": "utf-8",
-            "outCharset": "utf-8",
-            "notice": 0,
-            "platform": "yqq.json",
-            "needNewCode": 1,
-            "uin": ctx?.numericUin ?? 0,
-            "g_tk": ctx?.gTk ?? 5381,
-            "g_tk_new_20200303": ctx?.gTk ?? 5381,
-            "tmeLoginType": ctx?.loginType ?? 2
-        ]
-        if let keyst = ctx?.keyst, !keyst.isEmpty {
-            comm["authst"] = keyst
+        var comm: [String: Any]
+        if isAuthenticated, let ctx {
+            comm = [
+                "ct": 11,
+                "cv": 14_090_008,
+                "v": 14_090_008,
+                "chid": "10003505",
+                "tmeAppID": "qqmusic",
+                "OpenUDID": Self.randomLowerHex(bytes: 16),
+                "udid": Self.randomLowerHex(bytes: 16),
+                "os_ver": "10",
+                "phonetype": "MI 6",
+                "devicelevel": "29",
+                "newdevicelevel": "29",
+                "uin": ctx.uin,
+                "qq": ctx.uin,
+                "format": "json",
+                "platform": "yqq.json",
+                "authst": ctx.keyst,
+                "tmeLoginType": ctx.loginType
+            ]
+        } else {
+            comm = [
+                "ct": 24,
+                "cv": 0,
+                "uin": 0,
+                "format": "json"
+            ]
         }
 
-        var fullPayload = modules
-        fullPayload["comm"] = comm
+        for (key, value) in commOverride {
+            comm[key] = value
+        }
+
+        let payload: [String: Any] = [
+            "comm": comm,
+            "req_0": req
+        ]
 
         let bodyData = try JSONSerialization.data(
-            withJSONObject: fullPayload,
-            options: [.sortedKeys, .withoutEscapingSlashes]
+            withJSONObject: payload,
+            options: [.withoutEscapingSlashes]
         )
-        guard let bodyString = String(data: bodyData, encoding: .utf8) else {
-            throw PlaybackError.signatureFailed(platform: .qq, detail: "请求体 UTF-8 编码失败")
-        }
 
-        let targetURLString: String
-        if useSignedEndpoint {
-            let sign = try QQMusicSigner.sign(bodyString, logger: logger)
-            targetURLString = "\(Self.signedGatewayURL)?sign=\(sign)&format=json&inCharset=utf8&outCharset=utf-8"
-        } else {
-            targetURLString = Self.unsignedGatewayURL
-        }
-
-        guard let url = URL(string: targetURLString) else {
-            throw PlaybackError.unknown("Invalid QQ gateway URL")
+        guard let url = URL(string: Self.musicuEndpoint) else {
+            throw PlaybackError.unknown("Invalid QQ musicu.fcg URL")
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = bodyData
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(isAuthenticated ? Self.qqAndroidUA : Self.webUA, forHTTPHeaderField: "User-Agent")
         request.setValue(Self.referer, forHTTPHeaderField: "Referer")
-        request.setValue(Self.origin, forHTTPHeaderField: "Origin")
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if let cookieHeader = credentials?.cookieHeaderString, !cookieHeader.isEmpty {
-            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+
+        if isAuthenticated, let credentials, let ctx {
+            request.setValue(canonicalCookieHeader(credentials: credentials, ctx: ctx), forHTTPHeaderField: "Cookie")
         }
 
         let response = try await httpClient.send(
@@ -572,7 +761,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         guard let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any] else {
             logger.error(
                 category: .qqMusic,
-                "QQ gateway returned non-JSON response",
+                "QQ musicu returned non-JSON response",
                 metadata: ["endpoint": endpointTag, "snippet": response.utf8Snippet400]
             )
             throw PlaybackError.invalidResponse(platform: .qq, code: nil, message: "QQ 网关响应非 JSON")
@@ -591,10 +780,10 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                 statusCode: response.statusCode,
                 durationMs: durationMs,
                 businessCode: effectiveCode,
-                message: "QQ gateway error code=\(effectiveCode)",
+                message: "QQ musicu error code=\(effectiveCode)",
                 responseSnippet: response.utf8Snippet400
             )
-            if effectiveCode == 1000 || effectiveCode == 2000 {
+            if effectiveCode == 1000 || effectiveCode == 2000 || effectiveCode == 10006 {
                 throw PlaybackError.cookieExpired(platform: .qq, detail: "QQ 网关鉴权失效 (code=\(effectiveCode))")
             }
             throw PlaybackError.invalidResponse(
@@ -611,14 +800,13 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             statusCode: response.statusCode,
             durationMs: durationMs,
             businessCode: 0,
-            message: "QQ gateway success"
+            message: "QQ musicu success"
         )
         return (json, response)
     }
 
-    /// Follows QQ ptlogin2 `check_sig` redirects and performs the OAuth2 `QQLogin` exchange when `p_skey` is returned.
-    /// Note: Tencent risk control on fresh/unsigned device environments may omit `code` during `oauth2.0/authorize`,
-    /// in which case manual Cookie import (`uin` + `qm_keyst`/`qqmusic_key`) serves as the reliable primary fallback.
+    // MARK: - OAuth2 `check_sig` -> `authorize` -> `QQLogin` (`audioNative/qq.ts` lines 224-309)
+
     private func exchangeQQRedirectAndOAuth(
         redirectURLString: String,
         initialCookies: [String: String]
@@ -630,7 +818,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                 startingAt: redirectURL,
                 initialCookies: collected,
                 referer: "https://xui.ptlogin2.qq.com/",
-                userAgent: Self.userAgent,
+                userAgent: Self.webUA,
                 category: .auth,
                 endpointLabel: "ptlogin2.check_sig"
             )
@@ -640,7 +828,10 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         }
 
         let pSkey = collected["p_skey"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let uinValue = firstNonEmptyValue(forKeys: ["uin", "p_uin", "superuin", "o_cookie", "wxuin"], in: collected) ?? ""
+        let uinValue = firstNonEmptyValue(
+            forKeys: ["uin", "qqmusic_uin", "p_uin", "superuin", "o_cookie", "wxuin"],
+            in: collected
+        ) ?? ""
         logger.info(
             category: .auth,
             "QQ check_sig cookie summary",
@@ -651,42 +842,23 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             ]
         )
 
-        // If `p_skey` was captured from graph.qq.com, perform OAuth2 authorize -> musicu `QQLogin` exchange.
         if !pSkey.isEmpty {
             let gTk = QQMusicSigner.gTk(from: pSkey)
-            if let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize") {
+            let formFields = makeOAuthAuthorizeBody(gTk: gTk)
+            if let authURL = URL(string: "https://graph.qq.com/oauth2.0/authorize?\(formFields)") {
                 var authReq = URLRequest(url: authURL)
                 authReq.httpMethod = "POST"
-                authReq.setValue(
-                    "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1",
-                    forHTTPHeaderField: "Referer"
-                )
+                authReq.setValue("https://graph.qq.com/", forHTTPHeaderField: "Referer")
                 authReq.setValue("https://graph.qq.com", forHTTPHeaderField: "Origin")
                 authReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-
-                let formFields = [
-                    "response_type=code",
-                    "client_id=100497308",
-                    "redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1",
-                    "scope=all",
-                    "state=state",
-                    "switch=",
-                    "from_ptlogin=1",
-                    "src=1",
-                    "update_auth=1",
-                    "openapi=1010_1030",
-                    "g_tk=\(gTk)",
-                    "auth_time=\(Int(Date().timeIntervalSince1970 * 1000))",
-                    "ui=\(UUID().uuidString.uppercased())"
-                ].joined(separator: "&")
                 authReq.httpBody = formFields.data(using: .utf8)
 
                 do {
                     let (authResp, authCookies, visitedURLs) = try await httpClient.sendCollectingRedirects(
                         authReq,
                         initialCookies: collected,
-                        referer: "https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D1",
-                        userAgent: Self.userAgent,
+                        referer: "https://graph.qq.com/",
+                        userAgent: Self.webUA,
                         category: .auth,
                         endpointLabel: "oauth2.0/authorize"
                     )
@@ -713,6 +885,11 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                         }
                     }
 
+                    if foundCode == nil,
+                       let bodyText = String(data: authResp.data, encoding: .utf8) {
+                        foundCode = extractRegexCode(from: bodyText)
+                    }
+
                     logger.info(
                         category: .auth,
                         "QQ oauth2.0/authorize completed",
@@ -724,21 +901,19 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                     )
 
                     if let codeParam = foundCode {
-                        let loginModules: [String: Any] = [
-                            "req_0": [
-                                "module": "QQConnectLogin.LoginServer",
-                                "method": "QQLogin",
-                                "param": [
-                                    "code": codeParam
-                                ]
-                            ]
-                        ]
                         do {
-                            let (loginJSON, loginResp) = try await postGateway(
-                                modules: loginModules,
+                            let (loginJSON, loginResp) = try await postMusicu(
+                                req: [
+                                    "module": "QQConnectLogin.LoginServer",
+                                    "method": "QQLogin",
+                                    "param": ["code": codeParam]
+                                ],
                                 endpointTag: "QQConnectLogin.QQLogin",
-                                useSignedEndpoint: false,
-                                overrideCredentials: PlatformCredentials(platform: .qq, cookies: collected)
+                                commOverride: [
+                                    "g_tk": 5381,
+                                    "platform": "yqq"
+                                ],
+                                forceAnonymous: true
                             )
                             for (k, v) in loginResp.cookies where !v.isEmpty {
                                 collected[k] = v
@@ -752,6 +927,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                                 }
                                 if let musicUin = stringifyID(dataDict["musicid"]) {
                                     collected["uin"] = musicUin
+                                    collected["qqmusic_uin"] = musicUin
                                 }
                                 logger.info(
                                     category: .auth,
@@ -783,11 +959,36 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         return collected
     }
 
+    private func makeOAuthAuthorizeBody(gTk: Int) -> String {
+        let items: [(String, String)] = [
+            ("response_type", "code"),
+            ("client_id", Self.pt3rdAid),
+            ("redirect_uri", "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/"),
+            ("scope", "get_user_info,get_app_friends"),
+            ("state", "state"),
+            ("switch", ""),
+            ("from_ptlogin", "1"),
+            ("src", "1"),
+            ("update_auth", "1"),
+            ("openapi", "1010_1030"),
+            ("g_tk", "\(gTk)"),
+            ("auth_time", "\(Int(Date().timeIntervalSince1970 * 1000))"),
+            ("ui", UUID().uuidString.lowercased())
+        ]
+
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+/?:")
+        return items.map { key, value in
+            let ek = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let ev = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(ek)=\(ev)"
+        }.joined(separator: "&")
+    }
+
     // MARK: - Parsing & Credential Context
 
     private struct QQAuthContext {
         let uin: String
-        let numericUin: Int64
         let keyst: String
         let gTk: Int
         let loginType: Int
@@ -814,34 +1015,44 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
     private func extractAuthContext(from credentials: PlatformCredentials) -> QQAuthContext {
         let cookies = credentials.cookies
         let rawUin = firstNonEmptyValue(
-            forKeys: ["uin", "o_cookie", "p_uin", "wxuin", "superuin"],
+            forKeys: ["uin", "qqmusic_uin", "o_cookie", "p_uin", "wxuin", "superuin"],
             in: cookies
         ) ?? ""
 
         let normalizedUin = normalizeUin(rawUin)
-        let numericUin = Int64(normalizedUin) ?? 0
 
         let keyst = firstNonEmptyValue(
             forKeys: ["qm_keyst", "qqmusic_key", "p_skey", "skey"],
             in: cookies
         ) ?? ""
 
-        let gTkSource = firstNonEmptyValue(
-            forKeys: ["qm_keyst", "qqmusic_key", "p_skey", "skey"],
-            in: cookies
-        ) ?? ""
-        let gTk = gTkSource.isEmpty ? 5381 : QQMusicSigner.gTk(from: gTkSource)
+        let gTk = keyst.isEmpty ? 5381 : QQMusicSigner.gTk(from: keyst)
         let hasWxUin = !(cookies["wxuin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasUin = !(cookies["uin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let loginType = (hasWxUin && !hasUin) ? 1 : 2
 
         return QQAuthContext(
             uin: normalizedUin,
-            numericUin: numericUin,
             keyst: keyst,
             gTk: gTk,
             loginType: loginType
         )
+    }
+
+    private func canonicalCookieHeader(credentials: PlatformCredentials, ctx: QQAuthContext) -> String {
+        var merged = credentials.cookies
+        if ctx.hasUserIdentifier {
+            merged["uin"] = ctx.uin
+            merged["qqmusic_uin"] = ctx.uin
+        }
+        if !ctx.keyst.isEmpty {
+            merged["qm_keyst"] = ctx.keyst
+            merged["qqmusic_key"] = ctx.keyst
+        }
+        return merged.keys.sorted().compactMap { key -> String? in
+            guard let val = merged[key], !key.isEmpty, !val.isEmpty else { return nil }
+            return "\(key)=\(val)"
+        }.joined(separator: "; ")
     }
 
     private func normalizeUin(_ raw: String) -> String {
@@ -920,8 +1131,8 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         )
     }
 
-    private func parseVIPStatus(from creator: [String: Any]) -> (isVIP: Bool, label: String?) {
-        if let lvinfo = creator["lvinfo"] as? [[String: Any]], !lvinfo.isEmpty {
+    private func parseVIPStatus(from dict: [String: Any]) -> (isVIP: Bool, label: String?) {
+        if let lvinfo = dict["lvinfo"] as? [[String: Any]], !lvinfo.isEmpty {
             for item in lvinfo {
                 if let iconURL = item["iconurl"] as? String,
                    iconURL.lowercased().contains("svip") {
@@ -933,11 +1144,17 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             }
             return (true, "绿钻 VIP")
         }
-        if let vipInfo = creator["vipinfo"] as? [String: Any] {
+        if let vipInfo = dict["vipinfo"] as? [String: Any] {
             let isSvip = (intValue(vipInfo["isSvip"]) ?? 0) == 1
             let isVip = (intValue(vipInfo["isVip"]) ?? 0) == 1
             if isSvip { return (true, "超级会员") }
             if isVip { return (true, "绿钻 VIP") }
+        }
+        if let svip = intValue(dict["svip"]), svip > 0 {
+            return (true, "超级会员")
+        }
+        if let vip = intValue(dict["vip"]), vip > 0 {
+            return (true, "绿钻 VIP")
         }
         return (false, nil)
     }
@@ -973,6 +1190,39 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             let kv = pair.split(separator: "=", maxSplits: 1)
             if kv.count == 2, String(kv[0]) == name {
                 return String(kv[1]).removingPercentEncoding ?? String(kv[1])
+            }
+        }
+        return nil
+    }
+
+    private func extractRegexCode(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"[?&]code=([^&"'\s]+)"#, options: []) else {
+            return nil
+        }
+        let nsText = text as NSString
+        guard let match = regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: nsText.length)),
+              match.numberOfRanges >= 2 else {
+            return nil
+        }
+        let range = match.range(at: 1)
+        guard range.location != NSNotFound else { return nil }
+        let raw = nsText.substring(with: range)
+        return raw.removingPercentEncoding ?? raw
+    }
+
+    private static func startsWithDomainHost(_ value: String) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: #"^[a-z][a-z0-9.-]*\.[a-z]{2,}/"#, options: [.caseInsensitive]) else {
+            return false
+        }
+        let nsValue = value as NSString
+        return regex.firstMatch(in: value, options: [], range: NSRange(location: 0, length: nsValue.length)) != nil
+    }
+
+    private func firstNonEmptyString(in dict: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let s = dict[key] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
             }
         }
         return nil
@@ -1015,13 +1265,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         return nil
     }
 
-    private static func resolveOrCreateGUID() -> String {
-        let key = "com.dualtune.qq.guid"
-        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
-            return existing
-        }
-        let generated = String((0..<10).map { _ in "0123456789".randomElement()! })
-        UserDefaults.standard.set(generated, forKey: key)
-        return generated
+    private static func randomLowerHex(bytes count: Int) -> String {
+        (0..<count).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 }

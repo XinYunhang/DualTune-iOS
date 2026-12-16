@@ -146,82 +146,104 @@ public final class DirectHTTPClient: @unchecked Sendable {
     public func send(
         _ request: URLRequest,
         category: LogCategory,
-        endpointLabel: String
+        endpointLabel: String,
+        maxConnectionLostRetries: Int = 2
     ) async throws -> HTTPResponse {
-        let start = Date()
         let method = request.httpMethod ?? "GET"
+        let retryLimit = max(0, maxConnectionLostRetries)
+        var currentRequest = request
 
-        do {
-            let (data, urlResponse) = try await session.data(for: request)
-            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+        for attempt in 0...retryLimit {
+            let start = Date()
+            do {
+                let (data, urlResponse) = try await session.data(for: currentRequest)
+                let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
 
-            guard let httpResponse = urlResponse as? HTTPURLResponse else {
-                throw PlaybackError.networkUnavailable(detail: "非 HTTP 响应：\(endpointLabel)")
-            }
+                guard let httpResponse = urlResponse as? HTTPURLResponse else {
+                    throw PlaybackError.networkUnavailable(detail: "非 HTTP 响应：\(endpointLabel)")
+                }
 
-            let headers = Self.normalizeHeaders(httpResponse)
-            let cookies = Self.extractCookies(from: httpResponse)
-            let wrapped = HTTPResponse(
-                statusCode: httpResponse.statusCode,
-                data: data,
-                headers: headers,
-                cookies: cookies,
-                durationMs: durationMs,
-                finalURL: httpResponse.url
-            )
+                let headers = Self.normalizeHeaders(httpResponse)
+                let cookies = Self.extractCookies(from: httpResponse)
+                let wrapped = HTTPResponse(
+                    statusCode: httpResponse.statusCode,
+                    data: data,
+                    headers: headers,
+                    cookies: cookies,
+                    durationMs: durationMs,
+                    finalURL: httpResponse.url
+                )
 
-            if !(200...299).contains(httpResponse.statusCode) {
+                if !(200...299).contains(httpResponse.statusCode) {
+                    logger.logNetwork(
+                        category: category,
+                        method: method,
+                        endpoint: endpointLabel,
+                        statusCode: httpResponse.statusCode,
+                        durationMs: durationMs,
+                        message: "HTTP error response",
+                        responseSnippet: wrapped.utf8Snippet400
+                    )
+                    throw PlaybackError.httpError(
+                        statusCode: httpResponse.statusCode,
+                        endpoint: endpointLabel,
+                        bodySnippet: wrapped.utf8Snippet400
+                    )
+                }
+
+                logger.debug(
+                    category: category,
+                    "HTTP \(method) \(endpointLabel) -> \(httpResponse.statusCode)",
+                    metadata: [
+                        "http": "\(httpResponse.statusCode)",
+                        "durationMs": "\(durationMs)",
+                        "bytes": "\(data.count)"
+                    ]
+                )
+                return wrapped
+            } catch let error as PlaybackError {
+                throw error
+            } catch let urlError as URLError {
+                let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+                if urlError.code == .networkConnectionLost && attempt < retryLimit {
+                    logger.warn(
+                        category: category,
+                        "Transient URLError -1005 (networkConnectionLost); retrying with fresh connection",
+                        metadata: [
+                            "endpoint": endpointLabel,
+                            "attempt": "\(attempt + 1)/\(retryLimit)",
+                            "durationMs": "\(durationMs)"
+                        ]
+                    )
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    currentRequest.setValue("close", forHTTPHeaderField: "Connection")
+                    continue
+                }
+
                 logger.logNetwork(
                     category: category,
                     method: method,
                     endpoint: endpointLabel,
-                    statusCode: httpResponse.statusCode,
+                    statusCode: nil,
                     durationMs: durationMs,
-                    message: "HTTP error response",
-                    responseSnippet: wrapped.utf8Snippet400
+                    message: "URLError (\(urlError.errorCode)): \(urlError.localizedDescription)"
                 )
-                throw PlaybackError.httpError(
-                    statusCode: httpResponse.statusCode,
+                throw mapURLError(urlError, endpoint: endpointLabel)
+            } catch {
+                let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+                logger.logNetwork(
+                    category: category,
+                    method: method,
                     endpoint: endpointLabel,
-                    bodySnippet: wrapped.utf8Snippet400
+                    statusCode: nil,
+                    durationMs: durationMs,
+                    message: "Request failed: \(error.localizedDescription)"
                 )
+                throw PlaybackError.networkUnavailable(detail: error.localizedDescription)
             }
-
-            logger.debug(
-                category: category,
-                "HTTP \(method) \(endpointLabel) -> \(httpResponse.statusCode)",
-                metadata: [
-                    "http": "\(httpResponse.statusCode)",
-                    "durationMs": "\(durationMs)",
-                    "bytes": "\(data.count)"
-                ]
-            )
-            return wrapped
-        } catch let error as PlaybackError {
-            throw error
-        } catch let urlError as URLError {
-            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
-            logger.logNetwork(
-                category: category,
-                method: method,
-                endpoint: endpointLabel,
-                statusCode: nil,
-                durationMs: durationMs,
-                message: "URLError (\(urlError.errorCode)): \(urlError.localizedDescription)"
-            )
-            throw mapURLError(urlError, endpoint: endpointLabel)
-        } catch {
-            let durationMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
-            logger.logNetwork(
-                category: category,
-                method: method,
-                endpoint: endpointLabel,
-                statusCode: nil,
-                durationMs: durationMs,
-                message: "Request failed: \(error.localizedDescription)"
-            )
-            throw PlaybackError.networkUnavailable(detail: error.localizedDescription)
         }
+
+        throw PlaybackError.networkUnavailable(detail: "请求重试耗尽：\(endpointLabel)")
     }
 
     /// Follows HTTP redirects while accumulating all `Set-Cookie` headers across intermediate hops.
@@ -363,7 +385,7 @@ public final class DirectHTTPClient: @unchecked Sendable {
              .cannotFindHost,
              .cannotConnectToHost,
              .dnsLookupFailed:
-            return .networkUnavailable(detail: error.localizedDescription)
+            return .networkUnavailable(detail: "URLError(\(error.errorCode)): \(error.localizedDescription)")
         default:
             return .networkUnavailable(detail: "URLError(\(error.errorCode)): \(error.localizedDescription)")
         }

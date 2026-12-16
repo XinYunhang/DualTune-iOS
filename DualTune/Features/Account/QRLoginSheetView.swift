@@ -130,6 +130,8 @@ struct QRLoginSheetView: View {
             }
 
             statusMessage = "请使用手机端扫码（等待扫描）"
+            var consecutiveNetworkErrors = 0
+            let maxConsecutiveNetworkErrors = 5
 
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -138,6 +140,9 @@ struct QRLoginSheetView: View {
                 do {
                     let pollStatus = try await adapter.pollLoginStatus(session: session)
                     guard !Task.isCancelled else { break }
+
+                    consecutiveNetworkErrors = 0
+                    errorMessage = nil
 
                     switch pollStatus {
                     case .awaitingQRScan:
@@ -161,14 +166,37 @@ struct QRLoginSheetView: View {
                     }
                 } catch let playbackError as PlaybackError {
                     guard !Task.isCancelled else { break }
-                    if case .qrExpired = playbackError {
+                    switch playbackError {
+                    case .networkUnavailable, .networkTimeout:
+                        consecutiveNetworkErrors += 1
+                        if consecutiveNetworkErrors <= maxConsecutiveNetworkErrors {
+                            coordinator.logger.warn(
+                                category: .auth,
+                                "QR poll hit transient network error; auto-retrying",
+                                metadata: [
+                                    "platform": platform.shortTag,
+                                    "attempt": "\(consecutiveNetworkErrors)/\(maxConsecutiveNetworkErrors)",
+                                    "error": playbackError.localizedDescription
+                                ]
+                            )
+                            statusMessage = "切屏网络恢复中，自动重试（\(consecutiveNetworkErrors)/\(maxConsecutiveNetworkErrors)）..."
+                            errorMessage = nil
+                            continue
+                        }
+                        statusMessage = "网络中断"
+                        errorMessage = playbackError.localizedDescription
+                        return
+
+                    case .qrExpired:
                         statusMessage = "二维码已过期，请点击重新生成"
                         errorMessage = nil
-                    } else {
+                        return
+
+                    default:
                         statusMessage = "登录中断"
                         errorMessage = playbackError.localizedDescription
+                        return
                     }
-                    return
                 } catch {
                     guard !Task.isCancelled else { break }
                     statusMessage = "轮询异常"

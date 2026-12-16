@@ -7,15 +7,25 @@ struct MiniPlayerSheetView: View {
     @ObservedObject var sleepTimer: SleepTimerManager
     @Environment(\.dismiss) private var dismiss
 
-    @State private var isScrubbing = false
-    @State private var scrubTime: TimeInterval = 0
+    @State private var isDraggingSlider = false
+    @State private var dragPreviewTime: TimeInterval = 0
+    @State private var pendingSeekLockUntil: Date? = nil
+    @State private var lockedTargetTime: TimeInterval = 0
+    @State private var isShowingCustomTimerSheet = false
+    @State private var customMinutesDraft: Int = 25
 
     private var snapshot: PlaybackSnapshot {
         audioEngine.snapshot
     }
 
     private var displayedTime: TimeInterval {
-        isScrubbing ? scrubTime : snapshot.currentTime
+        if isDraggingSlider {
+            return dragPreviewTime
+        }
+        if let lockUntil = pendingSeekLockUntil, Date() < lockUntil {
+            return lockedTargetTime
+        }
+        return snapshot.currentTime
     }
 
     private var totalDuration: TimeInterval {
@@ -35,6 +45,8 @@ struct MiniPlayerSheetView: View {
                     progressSection
                     transportSection
                     Divider()
+                    audioQualitySection
+                    Divider()
                     sleepTimerSection
                     if let stream = snapshot.currentStream {
                         Divider()
@@ -51,6 +63,14 @@ struct MiniPlayerSheetView: View {
                         dismiss()
                     }
                 }
+            }
+            .sheet(isPresented: $isShowingCustomTimerSheet) {
+                CustomSleepTimerSheet(initialMinutes: customMinutesDraft) { selectedMinutes in
+                    customMinutesDraft = selectedMinutes
+                    sleepTimer.start(option: .custom(minutes: selectedMinutes))
+                }
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
             }
         }
     }
@@ -140,16 +160,25 @@ struct MiniPlayerSheetView: View {
                 value: Binding(
                     get: { min(displayedTime, totalDuration) },
                     set: { newValue in
-                        scrubTime = newValue
+                        // Only update local preview while dragging; never call `seek()` per frame.
+                        dragPreviewTime = newValue
                     }
                 ),
                 in: 0...totalDuration,
                 onEditingChanged: { editing in
-                    isScrubbing = editing
-                    if !editing {
-                        audioEngine.seek(to: scrubTime)
-                    } else {
-                        scrubTime = snapshot.currentTime
+                    if editing {
+                        if !isDraggingSlider {
+                            dragPreviewTime = displayedTime
+                            isDraggingSlider = true
+                        }
+                    } else if isDraggingSlider {
+                        isDraggingSlider = false
+                        let target = min(max(0, dragPreviewTime), totalDuration)
+                        lockedTargetTime = target
+                        pendingSeekLockUntil = Date().addingTimeInterval(0.45)
+                        Task {
+                            await coordinator.seek(to: target)
+                        }
                     }
                 }
             )
@@ -228,6 +257,30 @@ struct MiniPlayerSheetView: View {
         .buttonStyle(.plain)
     }
 
+    private var audioQualitySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("音质偏好", systemImage: "hifispeaker")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(coordinator.preferredQuality.displayTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            Picker("音质偏好", selection: $coordinator.preferredQuality) {
+                ForEach(PreferredAudioQuality.allCases) { quality in
+                    Text(quality.shortLabel).tag(quality)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text("\(coordinator.preferredQuality.detailDescription)（切换后将于下次点播/切歌生效）")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var sleepTimerSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -252,8 +305,38 @@ struct MiniPlayerSheetView: View {
                 ForEach(SleepTimerOption.presets) { option in
                     timerOptionButton(option)
                 }
+                customTimerButton
             }
         }
+    }
+
+    private var customTimerButton: some View {
+        let isCustomActive: Bool = {
+            if case .custom = sleepTimer.activeOption { return true }
+            return false
+        }()
+        let title: String = {
+            if case let .custom(mins) = sleepTimer.activeOption {
+                return "自定义 \(mins) 分"
+            }
+            return "自定义"
+        }()
+
+        return Button {
+            if case let .custom(mins) = sleepTimer.activeOption {
+                customMinutesDraft = mins
+            }
+            isShowingCustomTimerSheet = true
+        } label: {
+            Text(title)
+                .font(.caption.weight(isCustomActive ? .semibold : .regular))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(isCustomActive ? Color.indigo.opacity(0.2) : Color.secondary.opacity(0.12))
+                .foregroundStyle(isCustomActive ? Color.indigo : Color.primary)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
     }
 
     private func timerOptionButton(_ option: SleepTimerOption) -> some View {
@@ -306,5 +389,75 @@ struct MiniPlayerSheetView: View {
         guard seconds.isFinite, seconds >= 0 else { return "00:00" }
         let total = Int(seconds.rounded(.down))
         return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Custom 1...180 minute sleep timer picker sheet with steppers and estimated stop time preview.
+private struct CustomSleepTimerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var minutes: Int
+    let onConfirm: (Int) -> Void
+
+    init(initialMinutes: Int, onConfirm: @escaping (Int) -> Void) {
+        self._minutes = State(initialValue: max(1, min(180, initialMinutes)))
+        self.onConfirm = onConfirm
+    }
+
+    private var estimatedStopTimeText: String {
+        let targetDate = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        return targetDate.formatted(date: .omitted, time: .shortened)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                Picker("定时分钟数", selection: $minutes) {
+                    ForEach(1...180, id: \.self) { value in
+                        Text("\(value) 分钟").tag(value)
+                    }
+                }
+                .pickerStyle(.wheel)
+                .frame(height: 150)
+
+                HStack(spacing: 10) {
+                    stepButton(delta: -5, label: "-5")
+                    stepButton(delta: -1, label: "-1")
+                    stepButton(delta: 1, label: "+1")
+                    stepButton(delta: 5, label: "+5")
+                }
+
+                Text("预计将于 \(estimatedStopTimeText) 自动淡出暂停（最后 15 秒平滑衰减）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    onConfirm(minutes)
+                    dismiss()
+                } label: {
+                    Text("启动 \(minutes) 分钟定时关闭")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+            }
+            .padding()
+            .navigationTitle("自定义定时关闭")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stepButton(delta: Int, label: String) -> some View {
+        Button(label) {
+            minutes = max(1, min(180, minutes + delta))
+        }
+        .buttonStyle(.bordered)
+        .font(.subheadline.monospacedDigit())
     }
 }

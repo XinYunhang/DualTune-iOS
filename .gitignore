@@ -3,6 +3,10 @@
 *.xcworkspace
 DerivedData/
 build/
+.build/
 .swiftpm/
+.bsp/
+xtool/
+dist/
 *.xcuserdata
 *.xcuserstate

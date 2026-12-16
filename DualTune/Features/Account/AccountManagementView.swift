@@ -22,6 +22,7 @@ struct AccountManagementView: View {
                     ForEach(MusicPlatform.allCases) { platform in
                         platformCard(for: platform)
                     }
+                    audioPreferencesCard
                 }
                 .padding()
             }
@@ -52,6 +53,33 @@ struct AccountManagementView: View {
                 }
             }
         }
+    }
+
+    private var audioPreferencesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("播放设置 · 默认音质偏好", systemImage: "hifispeaker")
+                    .font(.headline)
+                Spacer()
+                Text(coordinator.preferredQuality.shortLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            Picker("音质偏好", selection: $coordinator.preferredQuality) {
+                ForEach(PreferredAudioQuality.allCases) { quality in
+                    Text(quality.shortLabel).tag(quality)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(coordinator.preferredQuality.detailDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private func platformCard(for platform: MusicPlatform) -> some View {

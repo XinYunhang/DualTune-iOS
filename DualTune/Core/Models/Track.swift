@@ -49,6 +49,55 @@ public enum AudioQuality: String, Codable, CaseIterable, Comparable, Sendable {
     }
 }
 
+/// User-configured target audio quality preference persisted in `UserDefaults`.
+public enum PreferredAudioQuality: String, Codable, CaseIterable, Identifiable, Sendable {
+    case autoHighest
+    case lossless
+    case high
+    case standard
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .autoHighest:
+            return "自动最高"
+        case .lossless:
+            return "无损 FLAC"
+        case .high:
+            return "高品质 320k"
+        case .standard:
+            return "标准 128k"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .autoHighest:
+            return "自动"
+        case .lossless:
+            return "无损"
+        case .high:
+            return "320k"
+        case .standard:
+            return "128k"
+        }
+    }
+
+    public var detailDescription: String {
+        switch self {
+        case .autoHighest:
+            return "优先请求平台最高可用音质，无权限或无该档位时自动向下兼容"
+        case .lossless:
+            return "优先无损 FLAC，无该档位时自动降级至 320k / 128k"
+        case .high:
+            return "从 320k 高品质起跳，节省流量并保持清晰度"
+        case .standard:
+            return "固定从 128k 标准音质起跳，加载最快、最省流量"
+        }
+    }
+}
+
 /// Reserved lyric container for future Phase 2+ rendering; unused in Phase 1 UI.
 public struct LyricPayload: Hashable, Codable, Sendable {
     public let originalLRC: String?

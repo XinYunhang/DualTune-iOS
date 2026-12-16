@@ -485,18 +485,23 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         return tracks
     }
 
-    public func resolvePlayableURL(for track: Track) async throws -> PlayableStream {
+    public func resolvePlayableURL(
+        for track: Track,
+        preferredQuality: PreferredAudioQuality
+    ) async throws -> PlayableStream {
         guard track.platform == .qq else {
             throw PlaybackError.unsupportedSource("QQMusicAdapter cannot resolve \(track.platform.shortTag)")
         }
 
         let songMid = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
-        var mediaMid = track.adapterOpaqueMeta["media_mid"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let initialMediaMid = track.adapterOpaqueMeta["media_mid"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var mediaMid = initialMediaMid
+        var detailInfo: (mediaMid: String?, sizeFlac: Int64?, size320: Int64?)?
 
-        // 1:1 with `audioNative/qq.ts` lines 836-850:
-        // If `media_mid` is missing, query `music.pf_song_detail_svr.get_song_detail_yqq` first.
         if mediaMid.isEmpty {
-            mediaMid = await fetchMediaMid(for: songMid) ?? ""
+            let fetched = await fetchSongDetailMediaInfo(for: songMid)
+            detailInfo = fetched
+            mediaMid = fetched.mediaMid ?? ""
         }
         if mediaMid.isEmpty {
             mediaMid = songMid
@@ -504,109 +509,87 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
 
         let credentials = keychain.loadCredentials(for: .qq)
         let ctx = credentials.map(extractAuthContext(from:))
+        let candidates = qqStreamCandidates(for: preferredQuality, mediaMid: mediaMid)
 
-        var candidates: [(filename: String, quality: AudioQuality, ext: String, kbps: Int, isPreview: Bool)] = []
-        if track.adapterOpaqueMeta["size_flac"] != "0" {
-            candidates.append(("F000\(mediaMid).flac", .lossless, "flac", 950, false))
-        }
-        if track.adapterOpaqueMeta["size_320mp3"] != "0" {
-            candidates.append(("M800\(mediaMid).mp3", .exhigh, "mp3", 320, false))
-        }
-        candidates.append(("M500\(mediaMid).mp3", .standard, "mp3", 128, false))
-        candidates.append(("RS02\(mediaMid).mp3", .trial, "mp3", 128, true))
+        logger.debug(
+            category: .qqMusic,
+            "Resolving QQ stream URL",
+            metadata: [
+                "trackId": track.id,
+                "preferred": preferredQuality.rawValue,
+                "mediaMid": mediaMid,
+                "loginType": ctx.map { "\($0.loginType)" } ?? "-",
+                "keystPrefix": ctx.map { String($0.keyst.prefix(4)) } ?? "<none>",
+                "metaSizeFlac": track.adapterOpaqueMeta["size_flac"] ?? "<unset>",
+                "metaSize320": track.adapterOpaqueMeta["size_320mp3"] ?? "<unset>"
+            ]
+        )
 
         var lastSnippet = ""
         var lastResultCode: Int?
         var lastSubcode: Int?
+        var triedDetailRefresh = detailInfo != nil
 
         for candidate in candidates {
-            // 1:1 with `audioNative/qq.ts` lines 856-868:
-            // `music.vkey.GetVkey.UrlGetVkey` on `musicu.fcg` with `commOverride: { ct: 24, cv: 0, format: 'json' }`.
-            let req: [String: Any] = [
-                "module": "music.vkey.GetVkey",
-                "method": "UrlGetVkey",
-                "param": [
-                    "filename": [candidate.filename],
-                    "guid": Self.randomLowerHex(bytes: 16),
-                    "songmid": [songMid],
-                    "songtype": [0],
-                    "uin": ctx?.uin ?? "0",
-                    "loginflag": 1,
-                    "platform": "20"
-                ]
-            ]
-
-            let (json, response) = try await postMusicu(
-                req: req,
-                endpointTag: "UrlGetVkey",
-                commOverride: [
-                    "ct": 24,
-                    "cv": 0,
-                    "format": "json"
-                ]
-            )
-            lastSnippet = response.utf8Snippet400
-
-            guard let req0 = json["req_0"] as? [String: Any],
-                  let dataDict = req0["data"] as? [String: Any],
-                  let midurlinfo = dataDict["midurlinfo"] as? [[String: Any]],
-                  let firstInfo = midurlinfo.first else {
-                logger.warn(
-                    category: .qqMusic,
-                    "QQ UrlGetVkey returned empty midurlinfo",
-                    metadata: ["filename": candidate.filename, "snippet": lastSnippet]
-                )
-                continue
+            if let resolved = try await requestVkeyStream(
+                track: track,
+                songMid: songMid,
+                filename: candidate.filename,
+                quality: candidate.quality,
+                ext: candidate.ext,
+                kbps: candidate.kbps,
+                isPreview: candidate.isPreview,
+                ctx: ctx,
+                lastSnippet: &lastSnippet,
+                lastResultCode: &lastResultCode,
+                lastSubcode: &lastSubcode
+            ) {
+                return resolved
             }
 
-            lastResultCode = intValue(firstInfo["result"])
-            lastSubcode = intValue(firstInfo["subcode"])
-            let purl = (firstInfo["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-            guard !purl.isEmpty else {
-                logger.warn(
+            // If a high-quality tier failed and we haven't checked authoritative `get_song_detail_yqq` yet,
+            // fetch it once: search results sometimes omit `media_mid` or differ from `songmid`.
+            if !triedDetailRefresh && (candidate.quality == .lossless || candidate.quality == .exhigh) {
+                triedDetailRefresh = true
+                let fetched = await fetchSongDetailMediaInfo(for: songMid)
+                detailInfo = fetched
+                logger.info(
                     category: .qqMusic,
-                    "QQ UrlGetVkey returned empty purl for candidate",
+                    "QQ high-tier miss detail check",
                     metadata: [
                         "trackId": track.id,
-                        "filename": candidate.filename,
+                        "failedFile": candidate.filename,
                         "result": lastResultCode.map(String.init) ?? "-",
                         "subcode": lastSubcode.map(String.init) ?? "-",
-                        "snippet": lastSnippet
+                        "detailMediaMid": fetched.mediaMid ?? "<nil>",
+                        "detailSizeFlac": fetched.sizeFlac.map(String.init) ?? "<nil>",
+                        "detailSize320": fetched.size320.map(String.init) ?? "<nil>"
                     ]
                 )
-                continue
-            }
 
-            guard let streamURL = buildStreamURL(from: purl, sipList: dataDict["sip"] as? [String]) else {
-                continue
+                if let authMediaMid = fetched.mediaMid, !authMediaMid.isEmpty, authMediaMid != mediaMid {
+                    mediaMid = authMediaMid
+                    let refreshedCandidates = qqStreamCandidates(for: preferredQuality, mediaMid: authMediaMid)
+                    for refreshed in refreshedCandidates {
+                        if let resolved = try await requestVkeyStream(
+                            track: track,
+                            songMid: songMid,
+                            filename: refreshed.filename,
+                            quality: refreshed.quality,
+                            ext: refreshed.ext,
+                            kbps: refreshed.kbps,
+                            isPreview: refreshed.isPreview,
+                            ctx: ctx,
+                            lastSnippet: &lastSnippet,
+                            lastResultCode: &lastResultCode,
+                            lastSubcode: &lastSubcode
+                        ) {
+                            return resolved
+                        }
+                    }
+                    break
+                }
             }
-
-            let isTrial = candidate.isPreview
-                || purl.uppercased().contains("RS02")
-                || purl.uppercased().contains("RS01")
-            if isTrial {
-                logger.warn(
-                    category: .qqMusic,
-                    "QQ UrlGetVkey returned trial preview stream",
-                    metadata: ["trackId": track.id, "filename": candidate.filename]
-                )
-            }
-
-            return PlayableStream(
-                trackID: track.id,
-                platform: .qq,
-                url: streamURL,
-                quality: isTrial ? .trial : candidate.quality,
-                isTrial: isTrial,
-                bitrateKbps: isTrial ? 128 : candidate.kbps,
-                fileExtension: candidate.ext,
-                expiresAt: Date().addingTimeInterval(3600),
-                requestHeaders: [
-                    "User-Agent": Self.webUA,
-                    "Referer": Self.referer
-                ]
-            )
         }
 
         logger.error(
@@ -614,9 +597,14 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             "QQ UrlGetVkey produced empty purl across all quality candidates",
             metadata: [
                 "trackId": track.id,
+                "preferred": preferredQuality.rawValue,
+                "mediaMid": mediaMid,
+                "detailSizeFlac": detailInfo?.sizeFlac.map(String.init) ?? (track.adapterOpaqueMeta["size_flac"] ?? "<unset>"),
+                "detailSize320": detailInfo?.size320.map(String.init) ?? (track.adapterOpaqueMeta["size_320mp3"] ?? "<unset>"),
                 "result": lastResultCode.map(String.init) ?? "-",
                 "subcode": lastSubcode.map(String.init) ?? "-",
                 "hasSession": (ctx?.hasMinimumSession == true) ? "true" : "false",
+                "loginType": ctx.map { "\($0.loginType)" } ?? "-",
                 "snippet": lastSnippet
             ]
         )
@@ -630,7 +618,137 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         throw PlaybackError.noCopyright(platform: .qq, trackTitle: track.title)
     }
 
-    private func fetchMediaMid(for songMid: String) async -> String? {
+    private func qqStreamCandidates(
+        for preferredQuality: PreferredAudioQuality,
+        mediaMid: String
+    ) -> [(filename: String, quality: AudioQuality, ext: String, kbps: Int, isPreview: Bool)] {
+        switch preferredQuality {
+        case .autoHighest, .lossless:
+            return [
+                ("F000\(mediaMid).flac", .lossless, "flac", 950, false),
+                ("M800\(mediaMid).mp3", .exhigh, "mp3", 320, false),
+                ("M500\(mediaMid).mp3", .standard, "mp3", 128, false),
+                ("RS02\(mediaMid).mp3", .trial, "mp3", 128, true)
+            ]
+        case .high:
+            return [
+                ("M800\(mediaMid).mp3", .exhigh, "mp3", 320, false),
+                ("M500\(mediaMid).mp3", .standard, "mp3", 128, false),
+                ("RS02\(mediaMid).mp3", .trial, "mp3", 128, true)
+            ]
+        case .standard:
+            return [
+                ("M500\(mediaMid).mp3", .standard, "mp3", 128, false),
+                ("RS02\(mediaMid).mp3", .trial, "mp3", 128, true)
+            ]
+        }
+    }
+
+    private func requestVkeyStream(
+        track: Track,
+        songMid: String,
+        filename: String,
+        quality: AudioQuality,
+        ext: String,
+        kbps: Int,
+        isPreview: Bool,
+        ctx: QQAuthContext?,
+        lastSnippet: inout String,
+        lastResultCode: inout Int?,
+        lastSubcode: inout Int?
+    ) async throws -> PlayableStream? {
+        // 1:1 with `audioNative/qq.ts` lines 856-868:
+        // `music.vkey.GetVkey.UrlGetVkey` on `musicu.fcg` with `commOverride: { ct: 24, cv: 0, format: 'json' }`.
+        let req: [String: Any] = [
+            "module": "music.vkey.GetVkey",
+            "method": "UrlGetVkey",
+            "param": [
+                "filename": [filename],
+                "guid": Self.randomLowerHex(bytes: 16),
+                "songmid": [songMid],
+                "songtype": [0],
+                "uin": ctx?.uin ?? "0",
+                "loginflag": 1,
+                "platform": "20"
+            ]
+        ]
+
+        let (json, response) = try await postMusicu(
+            req: req,
+            endpointTag: "UrlGetVkey",
+            commOverride: [
+                "ct": 24,
+                "cv": 0,
+                "format": "json"
+            ]
+        )
+        lastSnippet = response.utf8Snippet400
+
+        guard let req0 = json["req_0"] as? [String: Any],
+              let dataDict = req0["data"] as? [String: Any],
+              let midurlinfo = dataDict["midurlinfo"] as? [[String: Any]],
+              let firstInfo = midurlinfo.first else {
+            logger.warn(
+                category: .qqMusic,
+                "QQ UrlGetVkey returned empty midurlinfo",
+                metadata: ["filename": filename, "snippet": lastSnippet]
+            )
+            return nil
+        }
+
+        lastResultCode = intValue(firstInfo["result"])
+        lastSubcode = intValue(firstInfo["subcode"])
+        let purl = (firstInfo["purl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        guard !purl.isEmpty else {
+            logger.warn(
+                category: .qqMusic,
+                "QQ UrlGetVkey returned empty purl for candidate",
+                metadata: [
+                    "trackId": track.id,
+                    "filename": filename,
+                    "result": lastResultCode.map(String.init) ?? "-",
+                    "subcode": lastSubcode.map(String.init) ?? "-",
+                    "snippet": lastSnippet
+                ]
+            )
+            return nil
+        }
+
+        guard let streamURL = buildStreamURL(from: purl, sipList: dataDict["sip"] as? [String]) else {
+            return nil
+        }
+
+        let isTrial = isPreview
+            || purl.uppercased().contains("RS02")
+            || purl.uppercased().contains("RS01")
+        if isTrial {
+            logger.warn(
+                category: .qqMusic,
+                "QQ UrlGetVkey returned trial preview stream",
+                metadata: ["trackId": track.id, "filename": filename]
+            )
+        }
+
+        return PlayableStream(
+            trackID: track.id,
+            platform: .qq,
+            url: streamURL,
+            quality: isTrial ? .trial : quality,
+            isTrial: isTrial,
+            bitrateKbps: isTrial ? 128 : kbps,
+            fileExtension: ext,
+            expiresAt: Date().addingTimeInterval(3600),
+            requestHeaders: [
+                "User-Agent": Self.webUA,
+                "Referer": Self.referer
+            ]
+        )
+    }
+
+    private func fetchSongDetailMediaInfo(
+        for songMid: String
+    ) async -> (mediaMid: String?, sizeFlac: Int64?, size320: Int64?) {
         do {
             let (json, _) = try await postMusicu(
                 req: [
@@ -648,15 +766,324 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             let trackInfo = dataDict?["track_info"] as? [String: Any]
             let fileDict = trackInfo?["file"] as? [String: Any]
             let fetched = (fileDict?["media_mid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (fetched?.isEmpty == false) ? fetched : nil
+            let sizeFlac = int64Value(fileDict?["size_flac"])
+            let size320 = int64Value(fileDict?["size_320mp3"])
+            return ((fetched?.isEmpty == false) ? fetched : nil, sizeFlac, size320)
         } catch {
             logger.debug(
                 category: .qqMusic,
                 "Failed to fetch song detail for media_mid fallback",
                 metadata: ["songmid": songMid, "error": error.localizedDescription]
             )
+            return (nil, nil, nil)
+        }
+    }
+
+    // MARK: - Playlists
+
+    public func fetchUserPlaylists() async throws -> [Playlist] {
+        guard let credentials = keychain.loadCredentials(for: .qq) else {
+            throw PlaybackError.notAuthenticated(platform: .qq)
+        }
+        let ctx = extractAuthContext(from: credentials)
+        guard ctx.hasMinimumSession else {
+            throw PlaybackError.notAuthenticated(platform: .qq)
+        }
+
+        var collected: [Playlist] = []
+        var seenIDs: Set<String> = []
+
+        func appendUnique(_ playlist: Playlist) {
+            if !seenIDs.contains(playlist.id) {
+                seenIDs.insert(playlist.id)
+                collected.append(playlist)
+            }
+        }
+
+        // 1. Primary `musicu.fcg`: `music.musicasset.PlaylistBaseRead.GetPlaylistByUin`
+        do {
+            let (json, _) = try await postMusicu(
+                req: [
+                    "module": "music.musicasset.PlaylistBaseRead",
+                    "method": "GetPlaylistByUin",
+                    "param": ["uin": ctx.uin]
+                ],
+                endpointTag: "GetPlaylistByUin"
+            )
+            let req0 = json["req_0"] as? [String: Any]
+            let dataDict = req0?["data"] as? [String: Any]
+            let list = (dataDict?["v_playlist"] as? [[String: Any]])
+                ?? (dataDict?["playlist"] as? [[String: Any]])
+                ?? []
+
+            for item in list {
+                if let parsed = parseMusicuPlaylistItem(item, defaultCreator: "") {
+                    appendUnique(parsed)
+                }
+            }
+        } catch {
+            logger.warn(
+                category: .qqMusic,
+                "QQ GetPlaylistByUin failed; trying homepage playlists",
+                metadata: ["error": error.localizedDescription]
+            )
+        }
+
+        // 2. Homepage `fcg_get_profile_homepage.fcg`: captures `我喜欢` (dirid=201) + collected playlists.
+        if let url = URL(string: Self.profileURL) {
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
+            request.setValue(Self.referer, forHTTPHeaderField: "Referer")
+            request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+            request.setValue(canonicalCookieHeader(credentials: credentials, ctx: ctx), forHTTPHeaderField: "Cookie")
+
+            if let response = try? await httpClient.send(
+                request,
+                category: .qqMusic,
+                endpointLabel: "fcg_get_profile_homepage.playlists"
+            ),
+               let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+               intValue(json["code"]) == 0,
+               let dataDict = json["data"] as? [String: Any] {
+                let creatorNick = ((dataDict["creator"] as? [String: Any])?["nick"] as? String) ?? ""
+
+                if let mymusic = dataDict["mymusic"] as? [[String: Any]] {
+                    for entry in mymusic {
+                        let idNum = intValue(entry["id"]) ?? 0
+                        let title = (entry["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        guard idNum == 201 || title.contains("喜欢") else { continue }
+                        let count = intValue(entry["num0"]) ?? 0
+                        let cover = secureURL(from: entry["picurl"] as? String)
+                        let rawId = idNum > 0 ? "\(idNum)" : "201"
+                        appendUnique(
+                            Playlist(
+                                platform: .qq,
+                                rawId: rawId,
+                                title: title.isEmpty ? "我喜欢" : title,
+                                coverURL: cover,
+                                trackCount: count,
+                                creatorName: creatorNick,
+                                isLikedPlaylist: true,
+                                adapterOpaqueMeta: ["dirid": rawId]
+                            )
+                        )
+                    }
+                }
+
+                if let mydiss = dataDict["mydiss"] as? [String: Any],
+                   let dissList = mydiss["list"] as? [[String: Any]] {
+                    for entry in dissList {
+                        guard let dissid = stringifyID(entry["dissid"]), dissid != "0",
+                              let title = (entry["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !title.isEmpty else {
+                            continue
+                        }
+                        let cover = secureURL(from: entry["picurl"] as? String)
+                        let trackCount = extractCountFromSubtitle(entry["subtitle"] as? String)
+                            ?? intValue(entry["song_cnt"])
+                            ?? 0
+                        appendUnique(
+                            Playlist(
+                                platform: .qq,
+                                rawId: dissid,
+                                title: title,
+                                coverURL: cover,
+                                trackCount: trackCount,
+                                creatorName: creatorNick,
+                                isLikedPlaylist: false,
+                                adapterOpaqueMeta: ["disstid": dissid]
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // Guarantee "我喜欢" (dirid=201) entry exists when logged in even if homepage omitted it.
+        if !collected.contains(where: \.isLikedPlaylist) {
+            collected.insert(
+                Playlist(
+                    platform: .qq,
+                    rawId: "201",
+                    title: "我喜欢",
+                    coverURL: nil,
+                    trackCount: 0,
+                    creatorName: "",
+                    isLikedPlaylist: true,
+                    adapterOpaqueMeta: ["dirid": "201"]
+                ),
+                at: 0
+            )
+        } else {
+            collected.sort { lhs, rhs in
+                if lhs.isLikedPlaylist != rhs.isLikedPlaylist {
+                    return lhs.isLikedPlaylist
+                }
+                return false
+            }
+        }
+
+        logger.info(
+            category: .qqMusic,
+            "Fetched QQ Music user playlists",
+            metadata: ["count": "\(collected.count)"]
+        )
+        return collected
+    }
+
+    public func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track] {
+        guard playlist.platform == .qq else {
+            throw PlaybackError.unsupportedSource("QQMusicAdapter cannot load \(playlist.platform.shortTag) playlist")
+        }
+
+        let dirIdStr = playlist.adapterOpaqueMeta["dirid"]
+        let dissTidStr = playlist.adapterOpaqueMeta["disstid"]
+        let numericRaw = Int64(playlist.rawId) ?? 0
+        let isDir = (dirIdStr != nil) || (dissTidStr == nil && numericRaw > 0 && numericRaw < 10_000)
+
+        let param: [String: Any]
+        if isDir {
+            let dirIdVal = Int64(dirIdStr ?? playlist.rawId) ?? 201
+            param = [
+                "dirid": dirIdVal,
+                "disstid": 0,
+                "tag": true,
+                "song_begin": 0,
+                "song_num": 300,
+                "userinfo": true,
+                "orderlist": true
+            ]
+        } else {
+            let dissTidVal = Int64(dissTidStr ?? playlist.rawId) ?? numericRaw
+            param = [
+                "disstid": dissTidVal,
+                "tag": true,
+                "song_begin": 0,
+                "song_num": 300,
+                "userinfo": true,
+                "orderlist": true
+            ]
+        }
+
+        let (json, response) = try await postMusicu(
+            req: [
+                "module": "music.srfDissInfo.DissInfo",
+                "method": "CgiGetDiss",
+                "param": param
+            ],
+            endpointTag: "CgiGetDiss"
+        )
+
+        let req0 = json["req_0"] as? [String: Any]
+        let dataDict = req0?["data"] as? [String: Any]
+        var songList = dataDict?["songlist"] as? [[String: Any]] ?? []
+        if songList.isEmpty,
+           let cdlist = dataDict?["cdlist"] as? [[String: Any]],
+           let firstList = cdlist.first?["songlist"] as? [[String: Any]] {
+            songList = firstList
+        }
+
+        // Fallback: `music.srfDissInfo.aiDissInfo.uniform_get_Dissinfo`
+        if songList.isEmpty {
+            let fallbackId = Int64(dirIdStr ?? dissTidStr ?? playlist.rawId) ?? numericRaw
+            if let (aiJSON, _) = try? await postMusicu(
+                req: [
+                    "module": "music.srfDissInfo.aiDissInfo",
+                    "method": "uniform_get_Dissinfo",
+                    "param": [
+                        "dirid": fallbackId,
+                        "optype": 3,
+                        "tag": 1,
+                        "userinfo": 0,
+                        "pic_dpi": 300
+                    ]
+                ],
+                endpointTag: "uniform_get_Dissinfo"
+            ),
+               let aiReq0 = aiJSON["req_0"] as? [String: Any],
+               let aiData = aiReq0["data"] as? [String: Any],
+               let aiSongs = aiData["songlist"] as? [[String: Any]] {
+                songList = aiSongs
+            }
+        }
+
+        if songList.isEmpty {
+            logger.warn(
+                category: .qqMusic,
+                "QQ playlist tracks returned empty songlist",
+                metadata: ["playlistId": playlist.rawId, "snippet": response.utf8Snippet400]
+            )
+            return []
+        }
+
+        let tracks = songList.compactMap(parseSearchSong)
+        logger.info(
+            category: .qqMusic,
+            "Fetched QQ playlist tracks",
+            metadata: ["playlistId": playlist.rawId, "count": "\(tracks.count)"]
+        )
+        return tracks
+    }
+
+    private func parseMusicuPlaylistItem(_ item: [String: Any], defaultCreator: String) -> Playlist? {
+        let dirId = intValue(item["dirId"]) ?? intValue(item["dirid"]) ?? 0
+        let tid = stringifyID(item["tid"]) ?? stringifyID(item["disstid"]) ?? stringifyID(item["dissid"])
+        let dirShow = intValue(item["dirShow"])
+
+        // Ignore empty/hidden system placeholder buckets unless it is "我喜欢" (201) or has a valid disstid.
+        if dirShow == 0 && dirId != 201 {
             return nil
         }
+
+        let title = (item["dirName"] as? String)
+            ?? (item["dissname"] as? String)
+            ?? (item["title"] as? String)
+            ?? ""
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return nil }
+
+        let isLiked = dirId == 201
+        let rawId: String
+        var opaqueMeta: [String: String] = [:]
+
+        if isLiked {
+            rawId = "201"
+            opaqueMeta["dirid"] = "201"
+        } else if let tid, tid != "0" {
+            rawId = tid
+            opaqueMeta["disstid"] = tid
+            if dirId > 0 {
+                opaqueMeta["dirid"] = "\(dirId)"
+            }
+        } else if dirId > 0 {
+            rawId = "\(dirId)"
+            opaqueMeta["dirid"] = "\(dirId)"
+        } else {
+            return nil
+        }
+
+        let cover = secureURL(from: firstNonEmptyString(in: item, keys: ["bigpicUrl", "picUrl", "picurl", "logo"]))
+        let trackCount = intValue(item["songNum"]) ?? intValue(item["songnum"]) ?? intValue(item["song_cnt"]) ?? 0
+        let creatorDict = item["creator"] as? [String: Any]
+        let creator = (creatorDict?["nick"] as? String) ?? defaultCreator
+
+        return Playlist(
+            platform: .qq,
+            rawId: rawId,
+            title: trimmedTitle,
+            coverURL: cover,
+            trackCount: trackCount,
+            creatorName: creator,
+            isLikedPlaylist: isLiked,
+            adapterOpaqueMeta: opaqueMeta
+        )
+    }
+
+    private func extractCountFromSubtitle(_ subtitle: String?) -> Int? {
+        guard let subtitle else { return nil }
+        let digits = subtitle.prefix { $0.isNumber }
+        return digits.isEmpty ? nil : Int(digits)
     }
 
     /// Resolves `purl` into an HTTPS stream URL matching `audioNative/qq.ts` lines 872-875.
@@ -1029,7 +1456,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         let gTk = keyst.isEmpty ? 5381 : QQMusicSigner.gTk(from: keyst)
         let hasWxUin = !(cookies["wxuin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasUin = !(cookies["uin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let loginType = (hasWxUin && !hasUin) ? 1 : 2
+        let loginType = (keyst.hasPrefix("W_X_") || (hasWxUin && !hasUin)) ? 1 : 2
 
         return QQAuthContext(
             uin: normalizedUin,
@@ -1067,8 +1494,8 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
     }
 
     private func parseSearchSong(_ song: [String: Any]) -> Track? {
-        guard let songMid = song["mid"] as? String, !songMid.isEmpty,
-              let title = (song["title"] as? String) ?? (song["name"] as? String) else {
+        guard let songMid = firstNonEmptyString(in: song, keys: ["mid", "songmid", "qqMid"]),
+              let title = firstNonEmptyString(in: song, keys: ["title", "name", "songname"]) else {
             return nil
         }
 
@@ -1076,43 +1503,53 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
         let artists = singers.compactMap { $0["name"] as? String }
 
         let albumDict = song["album"] as? [String: Any]
-        let albumName = (albumDict?["name"] as? String) ?? "未知专辑"
-        let albumMid = albumDict?["mid"] as? String
-        let coverURL: URL? = albumMid.flatMap { mid in
-            guard !mid.isEmpty else { return nil }
-            return URL(string: "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(mid).jpg")
-        }
+        let albumName = firstNonEmptyString(in: albumDict ?? song, keys: ["name", "albumname"]) ?? "未知专辑"
+        let albumMid = firstNonEmptyString(in: albumDict ?? song, keys: ["mid", "albummid"])
+        let coverURL: URL? = albumMid.map { mid in
+            URL(string: "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(mid).jpg")
+        } ?? nil
 
         let interval = doubleValue(song["interval"]) ?? 0
 
         let fileDict = song["file"] as? [String: Any] ?? [:]
-        let mediaMid = (fileDict["media_mid"] as? String) ?? songMid
-        let sizeFlac = int64Value(fileDict["size_flac"]) ?? 0
-        let size320 = int64Value(fileDict["size_320mp3"]) ?? 0
-        let size128 = int64Value(fileDict["size_128mp3"]) ?? 0
-        let sizeTry = int64Value(fileDict["size_try"]) ?? 0
+        let mediaMid = firstNonEmptyString(in: fileDict, keys: ["media_mid", "mediaMid", "strMediaMid"])
+            ?? firstNonEmptyString(in: song, keys: ["media_mid", "mediaMid", "strMediaMid"])
+            ?? songMid
+
+        let sizeFlac = int64Value(fileDict["size_flac"] ?? song["sizeflac"])
+        let size320 = int64Value(fileDict["size_320mp3"] ?? song["size320"])
+        let size128 = int64Value(fileDict["size_128mp3"] ?? song["size128"])
+        let sizeTry = int64Value(fileDict["size_try"] ?? song["sizetry"])
 
         let quality: AudioQuality
-        if sizeFlac > 0 {
+        if (sizeFlac ?? 0) > 0 {
             quality = .lossless
-        } else if size320 > 0 {
+        } else if (size320 ?? 0) > 0 {
             quality = .exhigh
         } else {
             quality = .standard
         }
 
         let payDict = song["pay"] as? [String: Any] ?? [:]
-        let payPlay = intValue(payDict["pay_play"]) ?? 0
+        let payPlay = intValue(payDict["pay_play"] ?? payDict["payplay"]) ?? 0
         let requiresVIP = payPlay == 1
 
         var opaqueMeta: [String: String] = [
-            "media_mid": mediaMid,
-            "size_flac": "\(sizeFlac)",
-            "size_320mp3": "\(size320)",
-            "size_128mp3": "\(size128)",
-            "size_try": "\(sizeTry)"
+            "media_mid": mediaMid
         ]
-        if let songID = stringifyID(song["id"]) {
+        if let sizeFlac, sizeFlac > 0 {
+            opaqueMeta["size_flac"] = "\(sizeFlac)"
+        }
+        if let size320, size320 > 0 {
+            opaqueMeta["size_320mp3"] = "\(size320)"
+        }
+        if let size128, size128 > 0 {
+            opaqueMeta["size_128mp3"] = "\(size128)"
+        }
+        if let sizeTry, sizeTry > 0 {
+            opaqueMeta["size_try"] = "\(sizeTry)"
+        }
+        if let songID = stringifyID(song["id"] ?? song["songid"]) {
             opaqueMeta["song_id"] = songID
         }
 

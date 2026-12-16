@@ -1,6 +1,6 @@
 import Foundation
 
-/// Unified adapter contract isolating platform-specific auth, search, and stream resolution.
+/// Unified adapter contract isolating platform-specific auth, search, playlists, and stream resolution.
 /// UI and audio engine layers must only communicate through this abstraction and domain models.
 public protocol MusicSourceAdapter: AnyObject, Sendable {
     var platform: MusicPlatform { get }
@@ -23,8 +23,23 @@ public protocol MusicSourceAdapter: AnyObject, Sendable {
     /// Searches tracks on this platform and maps raw payloads into unified `Track` models.
     func search(keyword: String, limit: Int) async throws -> [Track]
 
-    /// Resolves a playable direct stream URL (prioritizing VIP / high quality when available).
-    func resolvePlayableURL(for track: Track) async throws -> PlayableStream
+    /// Resolves a playable direct stream URL starting from `preferredQuality` and falling back downward.
+    func resolvePlayableURL(
+        for track: Track,
+        preferredQuality: PreferredAudioQuality
+    ) async throws -> PlayableStream
+
+    /// Fetches user-created and subscribed playlists for the currently authenticated account.
+    func fetchUserPlaylists() async throws -> [Playlist]
+
+    /// Fetches all tracks inside a `Playlist` mapped into unified `Track` models.
+    func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track]
+}
+
+public extension MusicSourceAdapter {
+    func resolvePlayableURL(for track: Track) async throws -> PlayableStream {
+        try await resolvePlayableURL(for: track, preferredQuality: .autoHighest)
+    }
 }
 
 /// Aggregated multi-source search result preserving partial successes when one platform fails.
@@ -45,6 +60,24 @@ public struct SourceSearchOutcome: Sendable {
     }
 }
 
+/// Aggregated multi-source user playlists preserving partial successes when one platform fails.
+public struct SourcePlaylistsOutcome: Sendable {
+    public let playlists: [Playlist]
+    public let platformErrors: [MusicPlatform: PlaybackError]
+
+    public init(
+        playlists: [Playlist],
+        platformErrors: [MusicPlatform: PlaybackError] = [:]
+    ) {
+        self.playlists = playlists
+        self.platformErrors = platformErrors
+    }
+
+    public var hasErrors: Bool {
+        !platformErrors.isEmpty
+    }
+}
+
 /// Facade protocol coordinating multiple `MusicSourceAdapter` instances (Omni-style facade).
 public protocol MusicSourceAggregating: AnyObject, Sendable {
     func adapter(for platform: MusicPlatform) -> (any MusicSourceAdapter)?
@@ -55,7 +88,20 @@ public protocol MusicSourceAggregating: AnyObject, Sendable {
         limitPerSource: Int
     ) async -> SourceSearchOutcome
 
-    func resolvePlayableURL(for track: Track) async throws -> PlayableStream
+    func resolvePlayableURL(
+        for track: Track,
+        preferredQuality: PreferredAudioQuality
+    ) async throws -> PlayableStream
+
+    func fetchUserPlaylists(filter: SearchSourceFilter) async -> SourcePlaylistsOutcome
+
+    func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track]
 
     func checkAllAuthStatuses() async -> [MusicPlatform: AuthStatus]
+}
+
+public extension MusicSourceAggregating {
+    func resolvePlayableURL(for track: Track) async throws -> PlayableStream {
+        try await resolvePlayableURL(for: track, preferredQuality: .autoHighest)
+    }
 }

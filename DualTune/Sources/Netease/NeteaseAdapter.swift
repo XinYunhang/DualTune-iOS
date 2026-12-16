@@ -8,11 +8,14 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 NeteaseMusicDesktop/3.0.18"
     private static let referer = "https://music.163.com/"
     private static let origin = "https://music.163.com"
+    private static let userIdDefaultsKey = "com.dualtune.netease.userId"
 
     private let httpClient: DirectHTTPClient
     private let keychain: KeychainStore
     private let logger: AppLogger
     private let deviceId: String
+    private let stateLock = NSLock()
+    private var cachedUserId: String?
 
     public init(
         httpClient: DirectHTTPClient = .shared,
@@ -23,6 +26,7 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
         self.keychain = keychain
         self.logger = logger
         self.deviceId = Self.resolveOrCreateDeviceId()
+        self.cachedUserId = UserDefaults.standard.string(forKey: Self.userIdDefaultsKey)
     }
 
     // MARK: - Auth
@@ -55,6 +59,9 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
 
             let rawUserId = accountDict["id"] ?? profileDict["userId"]
             let userId = stringifyID(rawUserId) ?? "unknown"
+            if userId != "unknown" {
+                saveCachedUserId(userId)
+            }
             let nickname = (profileDict["nickname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let finalNickname = (nickname?.isEmpty == false) ? nickname! : "网易云用户"
             let avatarURL = secureURL(from: profileDict["avatarUrl"] as? String)
@@ -247,6 +254,7 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
 
     public func logout() async {
         keychain.deleteCredentials(for: .netease)
+        saveCachedUserId(nil)
         logger.info(category: .auth, "Logged out of NetEase")
     }
 
@@ -288,7 +296,10 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
         return tracks
     }
 
-    public func resolvePlayableURL(for track: Track) async throws -> PlayableStream {
+    public func resolvePlayableURL(
+        for track: Track,
+        preferredQuality: PreferredAudioQuality
+    ) async throws -> PlayableStream {
         guard track.platform == .netease else {
             throw PlaybackError.unsupportedSource("NeteaseAdapter cannot resolve \(track.platform.shortTag)")
         }
@@ -297,14 +308,16 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
             throw PlaybackError.streamUnavailable(trackID: track.id, reason: "无效网易云歌曲 ID")
         }
 
-        // Priority order: lossless -> exhigh -> standard.
-        // Note: if account lacks VIP or upstream enforces risk control on high-tier levels,
-        // fallback levels ensure we either obtain a playable stream or surface the exact upstream reason.
-        let levelAttempts: [(level: String, encodeType: String)] = [
-            ("lossless", "flac"),
-            ("exhigh", "aac"),
-            ("standard", "mp3")
-        ]
+        let levelAttempts = levelAttempts(for: preferredQuality)
+        logger.debug(
+            category: .netease,
+            "Resolving NetEase stream with quality preference",
+            metadata: [
+                "trackId": track.id,
+                "preferred": preferredQuality.rawValue,
+                "levels": levelAttempts.map(\.level).joined(separator: "->")
+            ]
+        )
 
         var lastObservedCode: Int?
         var lastObservedFee: Int?
@@ -423,6 +436,222 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
             trackID: track.id,
             reason: "未获取到可用播放直链 (code=\(lastObservedCode.map(String.init) ?? "-"))"
         )
+    }
+
+    // MARK: - Playlists
+
+    public func fetchUserPlaylists() async throws -> [Playlist] {
+        let uid = try await resolveAuthenticatedUserId()
+        let (json, response) = try await postEapi(
+            eapiPath: "/eapi/user/playlist",
+            apiPath: "/api/user/playlist",
+            params: [
+                "uid": uid,
+                "limit": 100,
+                "offset": 0,
+                "includeVideo": true
+            ]
+        )
+
+        guard let rawPlaylists = json["playlist"] as? [[String: Any]] else {
+            logger.warn(
+                category: .netease,
+                "NetEase user/playlist response missing playlist array",
+                metadata: ["snippet": response.utf8Snippet400]
+            )
+            return []
+        }
+
+        var mapped: [Playlist] = []
+        mapped.reserveCapacity(rawPlaylists.count)
+
+        for item in rawPlaylists {
+            guard let rawId = stringifyID(item["id"]),
+                  let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else {
+                continue
+            }
+
+            let specialType = intValue(item["specialType"]) ?? 0
+            let isLiked = specialType == 5 || name.contains("喜欢的音乐")
+            let coverURL = secureURL(from: item["coverImgUrl"] as? String)
+            let trackCount = intValue(item["trackCount"]) ?? 0
+            let creator = item["creator"] as? [String: Any]
+            let creatorName = (creator?["nickname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            mapped.append(
+                Playlist(
+                    platform: .netease,
+                    rawId: rawId,
+                    title: name,
+                    coverURL: coverURL,
+                    trackCount: trackCount,
+                    creatorName: creatorName,
+                    isLikedPlaylist: isLiked
+                )
+            )
+        }
+
+        mapped.sort { lhs, rhs in
+            if lhs.isLikedPlaylist != rhs.isLikedPlaylist {
+                return lhs.isLikedPlaylist
+            }
+            return false
+        }
+
+        logger.info(
+            category: .netease,
+            "Fetched NetEase user playlists",
+            metadata: ["count": "\(mapped.count)", "uid": uid]
+        )
+        return mapped
+    }
+
+    public func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track] {
+        guard playlist.platform == .netease else {
+            throw PlaybackError.unsupportedSource("NeteaseAdapter cannot load \(playlist.platform.shortTag) playlist")
+        }
+
+        let (json, response) = try await postEapi(
+            eapiPath: "/eapi/v6/playlist/detail",
+            apiPath: "/api/v6/playlist/detail",
+            params: [
+                "id": playlist.rawId,
+                "n": 100_000,
+                "s": 8
+            ]
+        )
+
+        guard let playlistDict = json["playlist"] as? [String: Any] else {
+            logger.warn(
+                category: .netease,
+                "NetEase playlist/detail missing playlist object",
+                metadata: ["playlistId": playlist.rawId, "snippet": response.utf8Snippet400]
+            )
+            return []
+        }
+
+        let inlineTracks = playlistDict["tracks"] as? [[String: Any]] ?? []
+        let trackIdEntries = playlistDict["trackIds"] as? [[String: Any]] ?? []
+        let orderedIDs = trackIdEntries.compactMap { stringifyID($0["id"]) }
+
+        // If inline `tracks` already covers every `trackIds` entry, return directly.
+        if !inlineTracks.isEmpty && (orderedIDs.isEmpty || inlineTracks.count >= orderedIDs.count) {
+            let tracks = inlineTracks.compactMap(parseSearchSong)
+            logger.info(
+                category: .netease,
+                "Fetched NetEase playlist tracks (inline)",
+                metadata: ["playlistId": playlist.rawId, "count": "\(tracks.count)"]
+            )
+            return tracks
+        }
+
+        guard !orderedIDs.isEmpty else {
+            return inlineTracks.compactMap(parseSearchSong)
+        }
+
+        // Complete all remaining IDs via `/eapi/v3/song/detail` in chunks of 400.
+        let fullTracks = try await fetchSongsByIds(orderedIDs)
+        logger.info(
+            category: .netease,
+            "Fetched NetEase playlist tracks via v3/song/detail",
+            metadata: [
+                "playlistId": playlist.rawId,
+                "requestedIds": "\(orderedIDs.count)",
+                "resolvedCount": "\(fullTracks.count)"
+            ]
+        )
+        return fullTracks
+    }
+
+    private func fetchSongsByIds(_ songIds: [String]) async throws -> [Track] {
+        var tracksById: [String: Track] = [:]
+        tracksById.reserveCapacity(songIds.count)
+
+        let chunkSize = 400
+        var offset = 0
+        while offset < songIds.count {
+            let end = min(offset + chunkSize, songIds.count)
+            let chunk = Array(songIds[offset..<end])
+            let cEntries = chunk.compactMap { id -> [String: Int64]? in
+                guard let numeric = Int64(id) else { return nil }
+                return ["id": numeric]
+            }
+            let cData = try JSONSerialization.data(withJSONObject: cEntries, options: [])
+            let cString = String(data: cData, encoding: .utf8) ?? "[]"
+            let idsListString = "[\(chunk.joined(separator: ","))]"
+
+            let (json, _) = try await postEapi(
+                eapiPath: "/eapi/v3/song/detail",
+                apiPath: "/api/v3/song/detail",
+                params: [
+                    "c": cString,
+                    "ids": idsListString
+                ]
+            )
+
+            let songs = json["songs"] as? [[String: Any]] ?? []
+            for rawSong in songs {
+                if let track = parseSearchSong(rawSong) {
+                    tracksById[track.rawId] = track
+                }
+            }
+            offset = end
+        }
+
+        return songIds.compactMap { tracksById[$0] }
+    }
+
+    private func resolveAuthenticatedUserId() async throws -> String {
+        if let cached = readCachedUserId(), !cached.isEmpty, cached != "unknown" {
+            return cached
+        }
+        let status = await checkAuthStatus()
+        if case let .authenticated(account) = status, !account.userId.isEmpty, account.userId != "unknown" {
+            saveCachedUserId(account.userId)
+            return account.userId
+        }
+        if case let .expired(reason) = status {
+            throw PlaybackError.cookieExpired(platform: .netease, detail: reason)
+        }
+        throw PlaybackError.notAuthenticated(platform: .netease)
+    }
+
+    private func readCachedUserId() -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cachedUserId
+    }
+
+    private func saveCachedUserId(_ userId: String?) {
+        stateLock.lock()
+        cachedUserId = userId
+        stateLock.unlock()
+        if let userId, !userId.isEmpty {
+            UserDefaults.standard.set(userId, forKey: Self.userIdDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.userIdDefaultsKey)
+        }
+    }
+
+    private func levelAttempts(for preferredQuality: PreferredAudioQuality) -> [(level: String, encodeType: String)] {
+        switch preferredQuality {
+        case .autoHighest, .lossless:
+            return [
+                ("lossless", "flac"),
+                ("exhigh", "aac"),
+                ("standard", "mp3")
+            ]
+        case .high:
+            return [
+                ("exhigh", "aac"),
+                ("standard", "mp3")
+            ]
+        case .standard:
+            return [
+                ("standard", "mp3")
+            ]
+        }
     }
 
     // MARK: - EAPI Transport & Mapping

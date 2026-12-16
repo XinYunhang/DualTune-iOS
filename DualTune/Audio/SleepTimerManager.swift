@@ -5,6 +5,7 @@ import Foundation
 public enum SleepTimerOption: Equatable, Hashable, Identifiable, Sendable {
     case off
     case minutes(Int)
+    case custom(minutes: Int)
     case endOfCurrentTrack
 
     public static let presets: [SleepTimerOption] = [
@@ -21,6 +22,8 @@ public enum SleepTimerOption: Equatable, Hashable, Identifiable, Sendable {
             return "off"
         case let .minutes(mins):
             return "minutes:\(mins)"
+        case let .custom(mins):
+            return "custom:\(mins)"
         case .endOfCurrentTrack:
             return "endOfCurrentTrack"
         }
@@ -32,6 +35,8 @@ public enum SleepTimerOption: Equatable, Hashable, Identifiable, Sendable {
             return "关闭"
         case let .minutes(mins):
             return "\(mins) 分钟"
+        case let .custom(mins):
+            return "自定义 \(mins) 分钟"
         case .endOfCurrentTrack:
             return "播完当前曲目"
         }
@@ -134,43 +139,11 @@ public final class SleepTimerManager: ObservableObject {
             break
 
         case let .minutes(minutes):
-            guard minutes > 0 else {
-                logger.warn(
-                    category: .sleepTimer,
-                    "Ignored non-positive sleep timer minutes",
-                    metadata: ["minutes": "\(minutes)"]
-                )
-                return
-            }
+            startCountdown(minutes: minutes, option: .minutes(minutes))
 
-            let totalSeconds = TimeInterval(minutes * 60)
-            targetFireDate = Date().addingTimeInterval(totalSeconds)
-            activeOption = .minutes(minutes)
-            remainingSeconds = totalSeconds
-            isFadingOut = false
-            pendingVolumeRestoreOnNextPlay = false
-
-            let task = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 100_000_000) // 100 ms smooth fade steps
-                    guard !Task.isCancelled else { break }
-                    guard let self else { break }
-                    self.handleTick()
-                    if self.activeOption == .off {
-                        break
-                    }
-                }
-            }
-            cancelBox.replaceTask(task)
-
-            logger.info(
-                category: .sleepTimer,
-                "Started countdown sleep timer",
-                metadata: [
-                    "minutes": "\(minutes)",
-                    "fadeOutSec": "\(Int(fadeOutDuration))"
-                ]
-            )
+        case let .custom(minutes):
+            let clamped = max(1, min(180, minutes))
+            startCountdown(minutes: clamped, option: .custom(minutes: clamped))
 
         case .endOfCurrentTrack:
             activeOption = .endOfCurrentTrack
@@ -210,6 +183,47 @@ public final class SleepTimerManager: ObservableObject {
     }
 
     // MARK: - Internal Tick & Triggers
+
+    private func startCountdown(minutes: Int, option: SleepTimerOption) {
+        guard minutes > 0 else {
+            logger.warn(
+                category: .sleepTimer,
+                "Ignored non-positive sleep timer minutes",
+                metadata: ["minutes": "\(minutes)"]
+            )
+            return
+        }
+
+        let totalSeconds = TimeInterval(minutes * 60)
+        targetFireDate = Date().addingTimeInterval(totalSeconds)
+        activeOption = option
+        remainingSeconds = totalSeconds
+        isFadingOut = false
+        pendingVolumeRestoreOnNextPlay = false
+
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000) // 100 ms smooth fade steps
+                guard !Task.isCancelled else { break }
+                guard let self else { break }
+                self.handleTick()
+                if self.activeOption == .off {
+                    break
+                }
+            }
+        }
+        cancelBox.replaceTask(task)
+
+        logger.info(
+            category: .sleepTimer,
+            "Started countdown sleep timer",
+            metadata: [
+                "option": option.id,
+                "minutes": "\(minutes)",
+                "fadeOutSec": "\(Int(fadeOutDuration))"
+            ]
+        )
+    }
 
     private func handleTick() {
         guard let targetFireDate else { return }

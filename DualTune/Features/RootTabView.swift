@@ -2,12 +2,13 @@ import SwiftUI
 
 private enum RootTab: Hashable {
     case search
+    case playlists
     case queue
     case account
     case logs
 }
 
-/// Root 4-tab shell hosting Search, Queue, Account Management, and Log Console.
+/// Root 5-tab shell hosting Search, Playlists, Queue, Account Management, and Log Console.
 struct RootTabView: View {
     @Bindable var coordinator: AppCoordinator
     @State private var selectedTab: RootTab = .search
@@ -16,6 +17,14 @@ struct RootTabView: View {
         TabView(selection: $selectedTab) {
             Tab("搜索", systemImage: "magnifyingglass", value: RootTab.search) {
                 SearchPlaybackView(
+                    coordinator: coordinator,
+                    audioEngine: coordinator.audioEngine,
+                    sleepTimer: coordinator.sleepTimer
+                )
+            }
+
+            Tab("歌单", systemImage: "music.note.list", value: RootTab.playlists) {
+                PlaylistsView(
                     coordinator: coordinator,
                     audioEngine: coordinator.audioEngine,
                     sleepTimer: coordinator.sleepTimer

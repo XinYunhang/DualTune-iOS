@@ -95,11 +95,84 @@ public final class MusicSourceHub: MusicSourceAggregating, Sendable {
         )
     }
 
-    public func resolvePlayableURL(for track: Track) async throws -> PlayableStream {
+    public func resolvePlayableURL(
+        for track: Track,
+        preferredQuality: PreferredAudioQuality
+    ) async throws -> PlayableStream {
         guard let adapter = adapters[track.platform] else {
             throw PlaybackError.unsupportedSource("未找到 \(track.platform.displayName) 适配器")
         }
-        return try await adapter.resolvePlayableURL(for: track)
+        return try await adapter.resolvePlayableURL(for: track, preferredQuality: preferredQuality)
+    }
+
+    public func fetchUserPlaylists(filter: SearchSourceFilter) async -> SourcePlaylistsOutcome {
+        let targetPlatforms = filter.targetPlatforms
+        var playlistsByPlatform: [MusicPlatform: [Playlist]] = [:]
+        var errorsByPlatform: [MusicPlatform: PlaybackError] = [:]
+
+        await withTaskGroup(of: (MusicPlatform, Result<[Playlist], PlaybackError>).self) { group in
+            for platform in targetPlatforms {
+                guard let adapter = adapters[platform] else {
+                    errorsByPlatform[platform] = .unsupportedSource("未注册 \(platform.displayName) 适配器")
+                    continue
+                }
+
+                group.addTask {
+                    do {
+                        let items = try await adapter.fetchUserPlaylists()
+                        return (platform, .success(items))
+                    } catch let playbackError as PlaybackError {
+                        return (platform, .failure(playbackError))
+                    } catch {
+                        return (platform, .failure(.unknown(error.localizedDescription)))
+                    }
+                }
+            }
+
+            for await (platform, outcome) in group {
+                switch outcome {
+                case let .success(items):
+                    playlistsByPlatform[platform] = items
+                case let .failure(error):
+                    errorsByPlatform[platform] = error
+                    logger.warn(
+                        category: platform.logCategory,
+                        "Aggregated playlists isolated platform failure",
+                        metadata: [
+                            "platform": platform.shortTag,
+                            "errorCode": error.shortCode,
+                            "detail": error.localizedDescription
+                        ]
+                    )
+                }
+            }
+        }
+
+        var merged: [Playlist] = []
+        for platform in targetPlatforms {
+            if let list = playlistsByPlatform[platform] {
+                merged.append(contentsOf: list)
+            }
+        }
+
+        merged.sort { lhs, rhs in
+            if lhs.isLikedPlaylist != rhs.isLikedPlaylist {
+                return lhs.isLikedPlaylist
+            }
+            return false
+        }
+
+        return SourcePlaylistsOutcome(
+            playlists: merged,
+            platformErrors: errorsByPlatform
+        )
+    }
+
+    public func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track] {
+        guard let adapter = adapters[playlist.platform] else {
+            throw PlaybackError.unsupportedSource("未找到 \(playlist.platform.displayName) 适配器")
+        }
+        return try await adapter.fetchPlaylistTracks(playlist: playlist)
     }
 
     public func checkAllAuthStatuses() async -> [MusicPlatform: AuthStatus] {

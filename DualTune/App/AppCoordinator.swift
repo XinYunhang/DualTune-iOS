@@ -1,6 +1,36 @@
 import Foundation
 import Observation
 
+/// Thread-safe storage for `PreferredAudioQuality` so the `@Sendable` `StreamURLResolver`
+/// can read the latest user preference without capturing `@MainActor` `AppCoordinator`.
+private final class QualityPreferenceBox: @unchecked Sendable {
+    private static let defaultsKey = "com.dualtune.preferredAudioQuality"
+    private let lock = NSLock()
+    private var currentValue: PreferredAudioQuality
+
+    init() {
+        if let raw = UserDefaults.standard.string(forKey: Self.defaultsKey),
+           let parsed = PreferredAudioQuality(rawValue: raw) {
+            self.currentValue = parsed
+        } else {
+            self.currentValue = .autoHighest
+        }
+    }
+
+    func get() -> PreferredAudioQuality {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentValue
+    }
+
+    func set(_ newValue: PreferredAudioQuality) {
+        lock.lock()
+        currentValue = newValue
+        lock.unlock()
+        UserDefaults.standard.set(newValue.rawValue, forKey: Self.defaultsKey)
+    }
+}
+
 /// Central application coordinator assembling adapters, audio engine, sleep timer, and diagnostic logging.
 @MainActor
 @Observable
@@ -13,6 +43,20 @@ public final class AppCoordinator {
     public let sleepTimer: SleepTimerManager
     public let logger: AppLogger
 
+    // MARK: - Preferences
+
+    public var preferredQuality: PreferredAudioQuality {
+        didSet {
+            guard preferredQuality != oldValue else { return }
+            qualityBox.set(preferredQuality)
+            logger.info(
+                category: .audio,
+                "Updated preferred audio quality",
+                metadata: ["quality": preferredQuality.rawValue]
+            )
+        }
+    }
+
     // MARK: - Search State
 
     public var searchKeyword: String = ""
@@ -20,6 +64,13 @@ public final class AppCoordinator {
     public var searchResults: [Track] = []
     public var searchPlatformErrors: [MusicPlatform: PlaybackError] = [:]
     public var isSearching: Bool = false
+
+    // MARK: - Playlist State
+
+    public var playlistFilter: SearchSourceFilter = .all
+    public var playlists: [Playlist] = []
+    public var playlistErrors: [MusicPlatform: PlaybackError] = [:]
+    public var isLoadingPlaylists: Bool = false
 
     // MARK: - Auth State
 
@@ -37,6 +88,7 @@ public final class AppCoordinator {
 
     @ObservationIgnored private var hasBootstrapped = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private let qualityBox = QualityPreferenceBox()
 
     public init(
         keychain: KeychainStore = .shared,
@@ -50,16 +102,19 @@ public final class AppCoordinator {
         self.audioEngine = audioEngine
         self.sleepTimer = sleepTimer
         self.logger = logger
+        self.preferredQuality = qualityBox.get()
 
         sleepTimer.attach(to: audioEngine)
 
         let hub = sourceHub
+        let qualityStorage = qualityBox
         let fixtureResolver = AudioTestFixtures.makePublicTestResolver()
         audioEngine.configureStreamResolver { track in
             if track.rawId.hasPrefix("fixture-") {
                 return try await fixtureResolver(track)
             }
-            return try await hub.resolvePlayableURL(for: track)
+            let targetQuality = qualityStorage.get()
+            return try await hub.resolvePlayableURL(for: track, preferredQuality: targetQuality)
         }
     }
 
@@ -114,6 +169,34 @@ public final class AppCoordinator {
     public func enqueueTrack(_ track: Track) {
         audioEngine.enqueue(track)
         showToast("已加入队列：\(track.title)")
+    }
+
+    public func seek(to time: TimeInterval) async {
+        audioEngine.seek(to: time)
+    }
+
+    // MARK: - Playlists
+
+    public func refreshPlaylists() async {
+        isLoadingPlaylists = true
+        defer { isLoadingPlaylists = false }
+
+        let outcome = await sourceHub.fetchUserPlaylists(filter: playlistFilter)
+        playlists = outcome.playlists
+        playlistErrors = outcome.platformErrors
+    }
+
+    public func dismissPlaylistError(for platform: MusicPlatform) {
+        playlistErrors.removeValue(forKey: platform)
+    }
+
+    public func fetchTracks(for playlist: Playlist) async throws -> [Track] {
+        try await sourceHub.fetchPlaylistTracks(playlist: playlist)
+    }
+
+    public func playPlaylistTracks(_ tracks: [Track], startIndex: Int = 0) {
+        guard !tracks.isEmpty else { return }
+        audioEngine.play(tracks: tracks, startIndex: startIndex)
     }
 
     /// Loads public HTTPS test streams (`AudioTestFixtures`) so engine, lock screen, and sleep timer

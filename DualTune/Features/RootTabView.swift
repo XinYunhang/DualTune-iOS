@@ -36,8 +36,7 @@ struct RootTabView: View {
                     }
                 }
             }
-            .clippedIfCovered(active: coordinator.isPresentingPlayerSheet)
-            .scaleEffect(coordinator.isPresentingPlayerSheet ? 0.95 : 1.0)
+            .scaleEffect(coordinator.isPresentingPlayerSheet ? 0.96 : 1.0)
             .overlay {
                 Color.black
                     .opacity(coordinator.isPresentingPlayerSheet ? 0.26 : 0.0)
@@ -78,17 +77,6 @@ struct RootTabView: View {
                     .padding(.top, 56)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
-        }
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func clippedIfCovered(active: Bool) -> some View {
-        if active {
-            clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        } else {
-            self
         }
     }
 }

@@ -153,6 +153,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private var currentItemID: String?
     private var wasPlayingBeforeInterruption = false
     private var isAudioSessionConfigured = false
+    private var isAudioSessionActive = false
 
     public init(
         logger: AppLogger = .shared,
@@ -413,9 +414,10 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     public func togglePlayPause() {
-        if snapshot.isPlaying {
+        switch snapshot.status {
+        case .playing, .buffering:
             pause()
-        } else {
+        default:
             resume()
         }
     }
@@ -441,10 +443,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 volume: player.volume,
                 queueMode: state.queueMode
             )
-        }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.nowPlayingController.update(with: self.snapshot, force: true)
         }
         logger.logPlayerEvent(event: "pause", trackID: track.id)
     }
@@ -484,10 +482,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 volume: player.volume,
                 queueMode: state.queueMode
             )
-        }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.nowPlayingController.update(with: self.snapshot, force: true)
         }
         logger.logPlayerEvent(event: "resume", trackID: track.id)
     }
@@ -531,25 +525,19 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     /// Returns the live hardware playback position directly from `AVPlayer` (or the locked seek target
-    /// while an asynchronous seek is still in flight), optionally subtracting clamped hardware output latency
-    /// (e.g. Bluetooth / AirPods) during active audio rendering so lyrics stay aligned with what the user hears.
-    public func precisePlaybackTime(compensatingOutputLatency: Bool = false) -> TimeInterval {
+    /// while an asynchronous seek is still in flight). `AVPlayer.currentTime()` already tracks the
+    /// synchronized audio render clock, so hardware `outputLatency` is NOT subtracted manually.
+    public func precisePlaybackTime() -> TimeInterval {
         if let locked = pendingSeekTarget {
             return locked
         }
-        var position = timeStore.currentTime
         if player.currentItem != nil {
             let live = CMTimeGetSeconds(player.currentTime())
             if live.isFinite && live >= 0 {
-                position = live
+                return live
             }
         }
-        if compensatingOutputLatency && isActivelyPlayingAudio {
-            let rawLatency = AVAudioSession.sharedInstance().outputLatency
-            let clampedLatency = min(max(rawLatency, 0.0), 0.35)
-            return max(0, position - clampedLatency)
-        }
-        return position
+        return timeStore.currentTime
     }
 
     public func previous() {
@@ -577,7 +565,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         let effectiveDuration = max(timeStore.duration, snapshot.duration)
         let clamped = max(0, effectiveDuration > 0 ? min(time, effectiveDuration) : time)
         let targetCMTime = CMTime(seconds: clamped, preferredTimescale: 600)
-        let seekTolerance = CMTime(seconds: 0.15, preferredTimescale: 600)
+        let toleranceBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
+        let toleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
 
         pendingSeekTarget = clamped
         seekGeneration &+= 1
@@ -609,7 +598,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         }
         resourceBox.replaceSeekTimeoutTask(timeoutTask)
 
-        player.seek(to: targetCMTime, toleranceBefore: seekTolerance, toleranceAfter: seekTolerance) { [weak self] finished in
+        player.seek(to: targetCMTime, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self, self.seekGeneration == expectedSeekGen else { return }
                 self.resourceBox.replaceSeekTimeoutTask(nil)
@@ -927,12 +916,14 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
             isAudioSessionConfigured = true
+            isAudioSessionActive = true
             logger.info(
                 category: .audio,
                 "Configured AVAudioSession (.playback) for background audio"
             )
         } catch {
             isAudioSessionConfigured = false
+            isAudioSessionActive = false
             logger.logPlayerEvent(
                 event: "audioSession.configureFailed",
                 detail: "Failed to configure AVAudioSession",
@@ -942,6 +933,9 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     private func activateAudioSessionIfNeeded() {
+        if isAudioSessionConfigured && isAudioSessionActive {
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         do {
             if !isAudioSessionConfigured {
@@ -949,7 +943,9 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 isAudioSessionConfigured = true
             }
             try session.setActive(true)
+            isAudioSessionActive = true
         } catch {
+            isAudioSessionActive = false
             logger.logPlayerEvent(
                 event: "audioSession.activateFailed",
                 detail: "Failed to activate AVAudioSession",
@@ -1008,6 +1004,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         case .began:
             wasPlayingBeforeInterruption = snapshot.isPlaying
             isActivelyPlayingAudio = false
+            isAudioSessionActive = false
             logger.warn(
                 category: .audio,
                 "Audio session interruption began",
@@ -1071,6 +1068,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private func handleMediaServicesReset() {
         logger.warn(category: .audio, "Media services were reset; reconfiguring AVAudioSession")
         isAudioSessionConfigured = false
+        isAudioSessionActive = false
         configureAudioSession()
     }
 

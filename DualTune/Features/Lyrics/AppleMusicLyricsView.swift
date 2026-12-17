@@ -39,6 +39,8 @@ struct AppleMusicLyricsView: View {
 
     @State private var activeLineIndex: Int = 0
     @State private var activeBreathingIndex: Int? = nil
+    @State private var optimisticActiveID: Int? = nil
+    @State private var optimisticLockUntil: Date? = nil
     @State private var isUserScrolling: Bool = false
     @State private var scrollReturnTask: Task<Void, Never>?
 
@@ -63,7 +65,7 @@ struct AppleMusicLyricsView: View {
     }
 
     private func effectiveLyricTime() -> TimeInterval {
-        max(0, audioEngine.precisePlaybackTime(compensatingOutputLatency: true) + currentTrackLyricOffset)
+        max(0, audioEngine.precisePlaybackTime() + currentTrackLyricOffset)
     }
 
     private var pollerKey: String {
@@ -114,6 +116,10 @@ struct AppleMusicLyricsView: View {
                 syncActivePositions()
             }
         }
+        .onChange(of: snapshot.currentTrack?.id) { _, _ in
+            optimisticActiveID = nil
+            optimisticLockUntil = nil
+        }
         .onDisappear {
             scrollReturnTask?.cancel()
         }
@@ -125,10 +131,26 @@ struct AppleMusicLyricsView: View {
         guard let lines = document?.lines, !lines.isEmpty else {
             if activeLineIndex != 0 { activeLineIndex = 0 }
             if activeBreathingIndex != nil { activeBreathingIndex = nil }
+            optimisticActiveID = nil
+            optimisticLockUntil = nil
             return
         }
 
         let liveTime = effectiveLyricTime()
+        if let lockedID = optimisticActiveID,
+           let lockedIndex = lines.firstIndex(where: { $0.id == lockedID }) {
+            let lockExpired = Date() >= (optimisticLockUntil ?? .distantPast)
+            let clockReachedTarget = liveTime + 0.05 >= lines[lockedIndex].startTime
+            if clockReachedTarget || lockExpired {
+                optimisticActiveID = nil
+                optimisticLockUntil = nil
+            } else {
+                if activeLineIndex != lockedIndex { activeLineIndex = lockedIndex }
+                if activeBreathingIndex != nil { activeBreathingIndex = nil }
+                return
+            }
+        }
+
         let nextLine = computeActiveLineIndex(in: lines, at: liveTime)
         let nextBreathing = computeActiveBreathingIndex(in: lines, at: liveTime)
 
@@ -206,18 +228,24 @@ struct AppleMusicLyricsView: View {
                 }
                 .padding(.horizontal, 24)
             }
-            .mask(
+            .overlay(alignment: .top) {
                 LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: .white, location: 0.08),
-                        .init(color: .white, location: 0.82),
-                        .init(color: .clear, location: 1.0)
-                    ],
+                    colors: [Color.black.opacity(0.32), Color.clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-            )
+                .frame(height: 26)
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.38)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 40)
+                .allowsHitTesting(false)
+            }
             .onScrollPhaseChange { _, newPhase in
                 handleScrollPhaseChange(newPhase, proxy: proxy)
             }
@@ -249,12 +277,13 @@ struct AppleMusicLyricsView: View {
         proxy: ScrollViewProxy
     ) -> some View {
         let blurAmount: CGFloat = {
-            if isActive || isUserScrolling || reduceMotion { return 0 }
+            if isActive || isUserScrolling || isPausedForTransition || reduceMotion || distance > 2 {
+                return 0
+            }
             switch distance {
-            case 0: return 0
-            case 1: return 1.0
+            case 1: return 1.2
             case 2: return 2.0
-            default: return 3.0
+            default: return 0
             }
         }()
 
@@ -264,7 +293,8 @@ struct AppleMusicLyricsView: View {
             switch distance {
             case 1: return 0.45
             case 2: return 0.34
-            default: return 0.25
+            case 3: return 0.22
+            default: return 0.16
             }
         }()
 
@@ -274,9 +304,11 @@ struct AppleMusicLyricsView: View {
             PlayerHaptics.shared.triggerSeekFeedback()
             scrollReturnTask?.cancel()
             isUserScrolling = false
+            optimisticActiveID = line.id
+            optimisticLockUntil = Date().addingTimeInterval(0.75)
             activeBreathingIndex = nil
             activeLineIndex = index
-            audioEngine.seek(to: max(0, line.startTime - currentTrackLyricOffset))
+            audioEngine.seek(to: max(0, line.startTime - currentTrackLyricOffset + 0.02))
             withAnimation(.spring(response: 0.46, dampingFraction: 0.84)) {
                 proxy.scrollTo(line.id, anchor: .center)
             }
@@ -287,7 +319,8 @@ struct AppleMusicLyricsView: View {
                         // Performance isolation: 60fps TimelineView wraps ONLY the single active row
                         // and pauses automatically whenever audio is buffering/waiting or paused.
                         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateLyricsClock)) { _ in
-                            let liveTime = effectiveLyricTime()
+                            let rawTime = effectiveLyricTime()
+                            let liveTime = (optimisticActiveID == line.id) ? max(rawTime, line.startTime) : rawTime
                             WordTimedKaraokeLineView(
                                 line: line,
                                 time: liveTime,
@@ -442,7 +475,7 @@ private struct IntroBreathingDotsView: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { _ in
-            let liveTime = max(0, audioEngine.precisePlaybackTime(compensatingOutputLatency: true) + lyricOffset)
+            let liveTime = max(0, audioEngine.precisePlaybackTime() + lyricOffset)
             let span = max(gapEnd - gapStart, 0.5)
             let progress = min(max(0, (liveTime - gapStart) / span), 1.0)
             let breath = 0.5 + 0.5 * sin(liveTime * 3.0)

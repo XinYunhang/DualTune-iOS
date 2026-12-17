@@ -25,7 +25,7 @@ struct HomeView: View {
                 .padding(.bottom, 32)
             }
             .refreshable {
-                await coordinator.refreshPlaylists()
+                await coordinator.refreshPlaylists(silent: false, force: true)
             }
             .toolbar(.hidden, for: .navigationBar)
         }

@@ -61,6 +61,7 @@ struct FullScreenPlayerView: View {
                 isPaused: isDraggingDown || isModeTransitioning
             )
             .ignoresSafeArea(.all)
+            .clipShape(RoundedRectangle(cornerRadius: isDraggingDown ? 36 : 0, style: .continuous))
 
             VStack(spacing: 0) {
                 topHandleBar
@@ -109,7 +110,6 @@ struct FullScreenPlayerView: View {
                 .opacity(0.001)
         }
         .preferredColorScheme(.dark)
-        .clippedIfDragging(active: isDraggingDown)
         .offset(y: dismissDragOffsetY)
         .task(id: snapshot.currentTrack?.id) {
             coordinator.loadLyricsIfNeeded(for: snapshot.currentTrack)
@@ -614,16 +614,16 @@ struct FullScreenPlayerView: View {
                     audioEngine.togglePlayPause()
                 }
             } label: {
-                if snapshot.status.isBusyLoading {
+                if isInitialTrackLoading {
                     ProgressView()
                         .tint(Color.white)
                         .frame(width: 64, height: 64)
                 } else {
-                    Image(systemName: snapshot.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: showsPauseSymbol ? "pause.fill" : "play.fill")
                         .font(.system(size: 40, weight: .bold))
                         .foregroundStyle((snapshot.currentTrack == nil && snapshot.queue.isEmpty) ? Color.white.opacity(0.35) : Color.white)
                         .contentTransition(.symbolEffect(.replace.offUp.byLayer))
-                        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: snapshot.isPlaying)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: showsPauseSymbol)
                         .frame(width: 64, height: 64)
                 }
             }
@@ -643,6 +643,24 @@ struct FullScreenPlayerView: View {
             }
             .buttonStyle(SpringControlPressStyle(showsPressHalo: true))
             .disabled(snapshot.queue.isEmpty)
+        }
+    }
+
+    private var isInitialTrackLoading: Bool {
+        switch snapshot.status {
+        case .resolvingStream, .loading:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var showsPauseSymbol: Bool {
+        switch snapshot.status {
+        case .playing, .buffering:
+            return true
+        default:
+            return false
         }
     }
 
@@ -1119,16 +1137,5 @@ private struct CustomSleepTimerSheet: View {
         }
         .buttonStyle(.bordered)
         .font(.subheadline.monospacedDigit())
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func clippedIfDragging(active: Bool) -> some View {
-        if active {
-            clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
-        } else {
-            self
-        }
     }
 }

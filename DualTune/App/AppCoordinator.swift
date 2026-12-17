@@ -190,6 +190,7 @@ public final class AppCoordinator {
     public var playlists: [Playlist] = []
     public var playlistErrors: [MusicPlatform: PlaybackError] = [:]
     public var isLoadingPlaylists: Bool = false
+    public private(set) var hasLoadedInitialSession: Bool = false
 
     public private(set) var activeLyricsTrackID: String? = nil
     public private(set) var activeLyricsDocument: ParsedLyricsDocument? = nil
@@ -214,6 +215,7 @@ public final class AppCoordinator {
     public var transientToast: String? = nil
 
     @ObservationIgnored private var hasBootstrapped = false
+    @ObservationIgnored private var isRefreshingPlaylistsInFlight = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private let qualityBox = QualityPreferenceBox()
     @ObservationIgnored private var recentTrackCancellable: AnyCancellable?
@@ -326,8 +328,9 @@ public final class AppCoordinator {
 
         let hasAnySession = authStatuses.values.contains { $0.isAuthenticated }
         if hasAnySession {
-            await refreshPlaylists(silent: !playlists.isEmpty)
+            await refreshPlaylists(silent: !playlists.isEmpty, force: true)
         }
+        hasLoadedInitialSession = true
     }
 
     // MARK: - Account Profile Convenience
@@ -486,7 +489,13 @@ public final class AppCoordinator {
         }
     }
 
-    public func refreshPlaylists(silent: Bool = false) async {
+    public func refreshPlaylists(silent: Bool = false, force: Bool = false) async {
+        if isRefreshingPlaylistsInFlight && !force {
+            return
+        }
+        isRefreshingPlaylistsInFlight = true
+        defer { isRefreshingPlaylistsInFlight = false }
+
         let shouldShowSpinner = !silent || playlists.isEmpty
         if shouldShowSpinner {
             isLoadingPlaylists = true

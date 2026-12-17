@@ -25,7 +25,7 @@ struct PlaylistsView: View {
                 .padding(.bottom, 28)
             }
             .refreshable {
-                await coordinator.refreshPlaylists()
+                await coordinator.refreshPlaylists(silent: false, force: true)
             }
             .navigationTitle("资料库")
             .toolbar {
@@ -55,12 +55,16 @@ struct PlaylistsView: View {
             .task {
                 guard !hasLoadedOnce else { return }
                 hasLoadedOnce = true
-                await coordinator.refreshPlaylists(silent: !coordinator.playlists.isEmpty)
+                if !coordinator.hasLoadedInitialSession && coordinator.playlists.isEmpty {
+                    await coordinator.refreshPlaylists(silent: !coordinator.playlists.isEmpty)
+                }
             }
             .onChange(of: coordinator.playlistFilter) { _, _ in
                 coordinator.hydrateCachedPlaylistsForCurrentFilter()
-                Task {
-                    await coordinator.refreshPlaylists(silent: !coordinator.playlists.isEmpty)
+                if !coordinator.hasLoadedInitialSession && coordinator.playlists.isEmpty {
+                    Task {
+                        await coordinator.refreshPlaylists(silent: !coordinator.playlists.isEmpty)
+                    }
                 }
             }
         }

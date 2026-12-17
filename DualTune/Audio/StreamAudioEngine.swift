@@ -123,7 +123,13 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     public let timeStore = PlaybackTimeStore()
 
     /// Reflects `AVPlayer.timeControlStatus == .playing` (actual audio rendering, excluding waiting/buffering).
-    @Published public private(set) var isActivelyPlayingAudio: Bool = false
+    @Published public private(set) var isActivelyPlayingAudio: Bool = false {
+        didSet {
+            if isActivelyPlayingAudio != oldValue {
+                onActivePlaybackStateChanged?(isActivelyPlayingAudio, precisePlaybackTime())
+            }
+        }
+    }
 
     @Published public private(set) var snapshot: PlaybackSnapshot = .empty {
         didSet {
@@ -137,18 +143,25 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     public var onTrackDidFinish: (() -> Void)?
+    public var onPeriodicTimeSample: ((TimeInterval, Bool) -> Void)?
+    public var onSeekPerformed: ((TimeInterval, Bool) -> Void)?
+    public var onActivePlaybackStateChanged: ((Bool, TimeInterval) -> Void)?
+    public var onSessionPersistenceHint: ((LocalLibraryCacheStore.PlaybackSessionSnapshot?) -> Void)?
 
     private let snapshotSubject = CurrentValueSubject<PlaybackSnapshot, Never>(.empty)
     private let player: AVPlayer
     private let logger: AppLogger
     private let nowPlayingController: NowPlayingController
+    private let prefetcher: StreamPrefetcher
     private let resourceBox = EngineResourceBox()
 
     private var streamResolver: StreamURLResolver?
+    private var qualityKeyProvider: () -> String = { "autoHighest" }
     private var playbackGeneration: UInt64 = 0
     private var pendingSeekTarget: TimeInterval? = nil
     private var seekGeneration: UInt64 = 0
     private var timeObserverToken: Any?
+    private var lastCheckpointSaveUptime: TimeInterval = 0
 
     private var currentItemID: String?
     private var wasPlayingBeforeInterruption = false
@@ -164,6 +177,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         self.player.automaticallyWaitsToMinimizeStalling = true
         self.player.volume = Self.normalPlaybackVolume
         self.nowPlayingController = nowPlayingController ?? NowPlayingController(logger: logger)
+        self.prefetcher = StreamPrefetcher(logger: logger)
 
         self.nowPlayingController.attach(to: self)
         configureAudioSession()
@@ -190,6 +204,82 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     public func configureStreamResolver(_ resolver: @escaping StreamURLResolver) {
         self.streamResolver = resolver
         logger.info(category: .audio, "Stream URL resolver configured")
+    }
+
+    public func configureQualityKeyProvider(_ provider: @escaping () -> String) {
+        self.qualityKeyProvider = provider
+    }
+
+    public func invalidatePrefetchCache() {
+        prefetcher.invalidateAll()
+    }
+
+    public func currentSessionSnapshot() -> LocalLibraryCacheStore.PlaybackSessionSnapshot? {
+        guard !snapshot.queue.isEmpty,
+              let index = snapshot.currentIndex,
+              snapshot.queue.indices.contains(index) else {
+            return nil
+        }
+        return LocalLibraryCacheStore.PlaybackSessionSnapshot(
+            queue: snapshot.queue,
+            currentIndex: index,
+            position: max(0, precisePlaybackTime()),
+            queueMode: snapshot.queueMode
+        )
+    }
+
+    /// Restores a previously saved queue & playback checkpoint strictly in `.paused` state without
+    /// resolving any stream URL or auto-playing audio on startup.
+    public func restorePausedSession(_ session: LocalLibraryCacheStore.PlaybackSessionSnapshot) {
+        guard session.queue.indices.contains(session.currentIndex) else { return }
+
+        resourceBox.replaceResolveTask(nil)
+        resourceBox.replaceSeekTimeoutTask(nil)
+        prefetcher.invalidateAll()
+        playbackGeneration &+= 1
+        pendingSeekTarget = nil
+        seekGeneration &+= 1
+
+        clearCurrentPlayerItem()
+        player.pause()
+
+        let track = session.queue[session.currentIndex]
+        let clampedPosition: TimeInterval
+        if track.duration > 0 {
+            clampedPosition = min(max(0, session.position), track.duration)
+        } else {
+            clampedPosition = max(0, session.position)
+        }
+
+        timeStore.currentTime = clampedPosition
+        timeStore.duration = track.duration
+        timeStore.bufferedTime = 0
+        isActivelyPlayingAudio = false
+
+        updateSnapshot { state in
+            state = PlaybackSnapshot(
+                status: .paused(track),
+                currentTrack: track,
+                currentStream: nil,
+                queue: session.queue,
+                currentIndex: session.currentIndex,
+                currentTime: clampedPosition,
+                duration: track.duration,
+                bufferedTime: 0,
+                volume: player.volume,
+                queueMode: session.queueMode
+            )
+        }
+
+        logger.info(
+            category: .audio,
+            "Restored paused playback session checkpoint",
+            metadata: [
+                "trackId": track.id,
+                "positionSec": String(format: "%.1f", clampedPosition),
+                "queueCount": "\(session.queue.count)"
+            ]
+        )
     }
 
     public func play(track: Track) {
@@ -278,6 +368,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             "Enqueued track",
             metadata: ["trackId": track.id, "queueCount": "\(updatedQueue.count)"]
         )
+        persistSessionCheckpoint(force: true)
 
         if shouldStartImmediately {
             play(tracks: updatedQueue, startIndex: 0)
@@ -330,6 +421,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             "Inserted track as play next",
             metadata: ["trackId": track.id, "insertIndex": "\(insertIndex)", "queueCount": "\(updatedQueue.count)"]
         )
+        persistSessionCheckpoint(force: true)
     }
 
     public func removeFromQueue(at index: Int) {
@@ -377,15 +469,16 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 queueMode: state.queueMode
             )
         }
+        persistSessionCheckpoint(force: true)
     }
 
     public func clearQueue() {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
+        prefetcher.invalidateAll()
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
-        isActivelyPlayingAudio = false
 
         clearCurrentPlayerItem()
         player.pause()
@@ -394,6 +487,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         timeStore.currentTime = 0
         timeStore.duration = 0
         timeStore.bufferedTime = 0
+        isActivelyPlayingAudio = false
 
         updateSnapshot { state in
             state = PlaybackSnapshot(
@@ -409,6 +503,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 queueMode: state.queueMode
             )
         }
+        onSessionPersistenceHint?(nil)
 
         logger.info(category: .audio, "Cleared playback queue and stopped player")
     }
@@ -445,6 +540,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             )
         }
         logger.logPlayerEvent(event: "pause", trackID: track.id)
+        persistSessionCheckpoint(force: true)
     }
 
     public func resume() {
@@ -459,7 +555,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
         if player.currentItem == nil {
             if let index = snapshot.currentIndex {
-                startPlayback(for: track, atIndex: index)
+                let resumePos = max(0, max(timeStore.currentTime, snapshot.currentTime))
+                startPlayback(for: track, atIndex: index, resumeTime: resumePos, autoPlay: true)
             }
             return
         }
@@ -572,6 +669,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         seekGeneration &+= 1
         let expectedSeekGen = seekGeneration
         timeStore.currentTime = clamped
+        onSeekPerformed?(clamped, isActivelyPlayingAudio)
 
         // Safety timeout: never leave `pendingSeekTarget` locked indefinitely if rapid seek cancels or CDN stalls.
         let timeoutTask = Task { [weak self] in
@@ -607,6 +705,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 let live = CMTimeGetSeconds(self.player.currentTime())
                 let settledTime = (live.isFinite && live >= 0) ? live : clamped
                 self.timeStore.currentTime = settledTime
+                self.onSeekPerformed?(settledTime, self.isActivelyPlayingAudio)
+                self.persistSessionCheckpoint(force: true)
 
                 self.logger.info(
                     category: .audio,
@@ -684,6 +784,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             "Changed playback queue mode",
             metadata: ["mode": mode.rawValue]
         )
+        persistSessionCheckpoint(force: true)
     }
 
     /// Re-resolves the active track's stream URL (e.g. after switching preferred audio quality)
@@ -725,7 +826,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
-        isActivelyPlayingAudio = false
         let expectedGeneration = playbackGeneration
 
         clearCurrentPlayerItem()
@@ -734,6 +834,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         timeStore.currentTime = resumeTime
         timeStore.duration = track.duration
         timeStore.bufferedTime = 0
+        isActivelyPlayingAudio = false
 
         updateSnapshot { state in
             state = PlaybackSnapshot(
@@ -749,6 +850,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 queueMode: state.queueMode
             )
         }
+        persistSessionCheckpoint(force: true)
 
         guard let resolver = streamResolver else {
             let error = PlaybackError.streamUnavailable(
@@ -761,47 +863,62 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
         logger.logPlayerEvent(event: "resolve.start", trackID: track.id, detail: track.title)
 
-        let task = Task { [weak self] in
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
             let startDate = Date()
+            let qualityKey = self.qualityKeyProvider()
             do {
-                let stream = try await resolver(track)
-                guard !Task.isCancelled else { return }
+                let resolved = try await self.prefetcher.resolveOrConsume(
+                    track: track,
+                    qualityKey: qualityKey,
+                    resolver: resolver,
+                    assetBuilder: { [weak self] stream in
+                        guard let self else {
+                            return AVURLAsset(url: stream.url)
+                        }
+                        return self.makeURLAsset(for: stream)
+                    }
+                )
+                guard !Task.isCancelled, self.playbackGeneration == expectedGeneration else { return }
 
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    guard self.playbackGeneration == expectedGeneration else { return }
-
-                    let elapsedMs = Int(Date().timeIntervalSince(startDate) * 1000)
-                    self.logger.logStreamResolution(
-                        category: track.platform.logCategory,
-                        track: track,
-                        stream: stream,
-                        durationMs: elapsedMs
-                    )
-                    self.beginAssetPlayback(
-                        track: track,
-                        stream: stream,
-                        expectedGeneration: expectedGeneration,
-                        resumeTime: resumeTime,
-                        autoPlay: autoPlay
+                let elapsedMs = Int(Date().timeIntervalSince(startDate) * 1000)
+                if resolved.fromPrefetch {
+                    self.logger.info(
+                        category: .audio,
+                        "Consumed prefetched stream/asset",
+                        metadata: [
+                            "trackId": track.id,
+                            "quality": resolved.stream.quality.displayLabel,
+                            "host": resolved.stream.hostForLogging
+                        ]
                     )
                 }
+                self.logger.logStreamResolution(
+                    category: track.platform.logCategory,
+                    track: track,
+                    stream: resolved.stream,
+                    durationMs: elapsedMs
+                )
+                self.beginAssetPlayback(
+                    track: track,
+                    stream: resolved.stream,
+                    prebuiltAsset: resolved.asset,
+                    expectedGeneration: expectedGeneration,
+                    resumeTime: resumeTime,
+                    autoPlay: autoPlay
+                )
             } catch is CancellationError {
                 return
             } catch let playbackError as PlaybackError {
-                await MainActor.run { [weak self] in
-                    guard let self, self.playbackGeneration == expectedGeneration else { return }
-                    self.failPlayback(track: track, error: playbackError)
-                }
+                guard self.playbackGeneration == expectedGeneration else { return }
+                self.failPlayback(track: track, error: playbackError)
             } catch {
-                await MainActor.run { [weak self] in
-                    guard let self, self.playbackGeneration == expectedGeneration else { return }
-                    let wrapped = PlaybackError.streamUnavailable(
-                        trackID: track.id,
-                        reason: error.localizedDescription
-                    )
-                    self.failPlayback(track: track, error: wrapped)
-                }
+                guard self.playbackGeneration == expectedGeneration else { return }
+                let wrapped = PlaybackError.streamUnavailable(
+                    trackID: track.id,
+                    reason: error.localizedDescription
+                )
+                self.failPlayback(track: track, error: wrapped)
             }
         }
         resourceBox.replaceResolveTask(task)
@@ -810,6 +927,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private func beginAssetPlayback(
         track: Track,
         stream: PlayableStream,
+        prebuiltAsset: AVURLAsset? = nil,
         expectedGeneration: UInt64,
         resumeTime: TimeInterval = 0,
         autoPlay: Bool = true
@@ -819,7 +937,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         activateAudioSessionIfNeeded()
         ensureNormalVolumeIfMuted(reason: "beginAssetPlayback")
 
-        let asset = makeURLAsset(for: stream)
+        let asset = prebuiltAsset ?? makeURLAsset(for: stream)
         let item = AVPlayerItem(asset: asset)
         currentItemID = track.id
 
@@ -841,7 +959,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             )
         }
 
-        if resumeTime > 1.0 {
+        if resumeTime > 0.3 {
             let targetCMTime = CMTime(seconds: resumeTime, preferredTimescale: 600)
             let seekTolerance = CMTime(seconds: 0.15, preferredTimescale: 600)
             player.seek(to: targetCMTime, toleranceBefore: seekTolerance, toleranceAfter: seekTolerance)
@@ -1240,6 +1358,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         timeStore.currentTime = safeCurrent
         timeStore.duration = effectiveDuration
         timeStore.bufferedTime = buffered
+        onPeriodicTimeSample?(safeCurrent, isActivelyPlayingAudio)
+        persistSessionCheckpoint(force: false)
 
         // Broadcast full PlaybackSnapshot ONLY when duration meaningfully changes,
         // keeping high-frequency ticks isolated to `timeStore`.
@@ -1286,6 +1406,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                     "outputLatencyMs": "\(latencyMs)"
                 ]
             )
+            scheduleNextTrackPrefetchIfEligible()
         }
 
         if case .failed = snapshot.status { return }
@@ -1301,6 +1422,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             }
         case .waitingToPlayAtSpecifiedRate:
             nextStatus = .buffering(track)
+            prefetcher.pauseForBuffering()
             logger.debug(
                 category: .audio,
                 "Player waiting to play",
@@ -1517,6 +1639,39 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             "Restored player volume to 1.0 before playback",
             metadata: ["reason": reason]
         )
+    }
+
+    private func scheduleNextTrackPrefetchIfEligible() {
+        guard let resolver = streamResolver,
+              snapshot.queueMode == .sequential,
+              let currentIndex = snapshot.currentIndex else {
+            return
+        }
+        let nextIndex = currentIndex + 1
+        guard snapshot.queue.indices.contains(nextIndex) else { return }
+
+        let nextTrack = snapshot.queue[nextIndex]
+        prefetcher.scheduleNextTrackPrefetch(
+            track: nextTrack,
+            qualityKey: qualityKeyProvider(),
+            resolver: resolver,
+            assetBuilder: { [weak self] stream in
+                guard let self else {
+                    return AVURLAsset(url: stream.url)
+                }
+                return self.makeURLAsset(for: stream)
+            }
+        )
+    }
+
+    private func persistSessionCheckpoint(force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && (now - lastCheckpointSaveUptime) < 10.0 {
+            return
+        }
+        guard let session = currentSessionSnapshot() else { return }
+        lastCheckpointSaveUptime = now
+        onSessionPersistenceHint?(session)
     }
 
     private func updateSnapshot(_ mutate: (inout PlaybackSnapshot) -> Void) {

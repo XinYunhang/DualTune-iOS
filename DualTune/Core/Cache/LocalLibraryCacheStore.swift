@@ -15,6 +15,29 @@ public final class LocalLibraryCacheStore: @unchecked Sendable {
         public let updatedAt: Date
     }
 
+    /// Persisted playback checkpoint (tracks/index/position/mode only; never stores stream URLs).
+    public struct PlaybackSessionSnapshot: Codable, Equatable, Sendable {
+        public let queue: [Track]
+        public let currentIndex: Int
+        public let position: TimeInterval
+        public let queueMode: PlaybackQueueMode
+        public let savedAt: Date
+
+        public init(
+            queue: [Track],
+            currentIndex: Int,
+            position: TimeInterval,
+            queueMode: PlaybackQueueMode,
+            savedAt: Date = Date()
+        ) {
+            self.queue = queue
+            self.currentIndex = currentIndex
+            self.position = max(0, position)
+            self.queueMode = queueMode
+            self.savedAt = savedAt
+        }
+    }
+
     private struct CachedPlaylistTracks: Codable, Sendable {
         let playlistID: String
         let platform: MusicPlatform
@@ -39,6 +62,7 @@ public final class LocalLibraryCacheStore: @unchecked Sendable {
     private let tracksDirectoryURL: URL
     private let lyricsDirectoryURL: URL
     private let lyricOffsetsFileURL: URL
+    private let playbackSessionFileURL: URL
     private let lock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -52,6 +76,7 @@ public final class LocalLibraryCacheStore: @unchecked Sendable {
         self.tracksDirectoryURL = root.appendingPathComponent("tracks", isDirectory: true)
         self.lyricsDirectoryURL = root.appendingPathComponent("lyrics", isDirectory: true)
         self.lyricOffsetsFileURL = root.appendingPathComponent("lyric_offsets.json", isDirectory: false)
+        self.playbackSessionFileURL = root.appendingPathComponent("playback_session.json", isDirectory: false)
 
         let jsonEncoder = JSONEncoder()
         jsonEncoder.dateEncodingStrategy = .iso8601
@@ -238,6 +263,41 @@ public final class LocalLibraryCacheStore: @unchecked Sendable {
         let sanitized = offsets.filter { abs($0.value) >= 0.05 }
         guard let data = try? encoder.encode(sanitized) else { return }
         try? data.write(to: lyricOffsetsFileURL, options: .atomic)
+    }
+
+    // MARK: - Playback Session Checkpoint Persistence (Zero Stream URLs)
+
+    public func loadPlaybackSession() -> PlaybackSessionSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let data = try? Data(contentsOf: playbackSessionFileURL),
+              let decoded = try? decoder.decode(PlaybackSessionSnapshot.self, from: data),
+              !decoded.queue.isEmpty,
+              decoded.queue.indices.contains(decoded.currentIndex) else {
+            return nil
+        }
+        return decoded
+    }
+
+    public func savePlaybackSession(_ session: PlaybackSessionSnapshot) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !session.queue.isEmpty, session.queue.indices.contains(session.currentIndex) else {
+            try? FileManager.default.removeItem(at: playbackSessionFileURL)
+            return
+        }
+        ensureDirectoriesExist()
+        guard let data = try? encoder.encode(session) else { return }
+        try? data.write(to: playbackSessionFileURL, options: .atomic)
+    }
+
+    public func clearPlaybackSession() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        try? FileManager.default.removeItem(at: playbackSessionFileURL)
     }
 
     // MARK: - Helpers

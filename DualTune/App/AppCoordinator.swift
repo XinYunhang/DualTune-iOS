@@ -133,6 +133,7 @@ public final class AppCoordinator {
     public let audioEngine: StreamAudioEngine
     public let sleepTimer: SleepTimerManager
     public let cacheStore: LocalLibraryCacheStore
+    public let lyricsSync: LyricsSyncEngine
     public let logger: AppLogger
 
     // MARK: - Preferences
@@ -236,6 +237,7 @@ public final class AppCoordinator {
         self.audioEngine = audioEngine
         self.sleepTimer = sleepTimer
         self.cacheStore = cacheStore
+        self.lyricsSync = LyricsSyncEngine()
         self.logger = logger
         self.preferredQuality = qualityBox.get()
 
@@ -270,12 +272,46 @@ public final class AppCoordinator {
         let hub = sourceHub
         let qualityStorage = qualityBox
         let fixtureResolver = AudioTestFixtures.makePublicTestResolver()
+        audioEngine.configureQualityKeyProvider { qualityStorage.get().rawValue }
         audioEngine.configureStreamResolver { track in
             if track.rawId.hasPrefix("fixture-") {
                 return try await fixtureResolver(track)
             }
             let targetQuality = qualityStorage.get()
             return try await hub.resolvePlayableURL(for: track, preferredQuality: targetQuality)
+        }
+
+        let engineRef = audioEngine
+        lyricsSync.configure(
+            engineTimeProvider: { [weak engineRef] in
+                engineRef?.precisePlaybackTime() ?? 0
+            },
+            seekHandler: { [weak engineRef] target in
+                engineRef?.seek(to: target)
+            }
+        )
+
+        audioEngine.onActivePlaybackStateChanged = { [weak self] isPlaying, time in
+            self?.lyricsSync.updatePlaybackState(isActivelyPlaying: isPlaying, engineTime: time)
+        }
+        audioEngine.onSeekPerformed = { [weak self] time, isPlaying in
+            self?.lyricsSync.notifyExternalSeek(to: time, isActivelyPlaying: isPlaying)
+        }
+        audioEngine.onPeriodicTimeSample = { [weak self] time, isPlaying in
+            self?.lyricsSync.ingestPeriodicSample(time, isActivelyPlaying: isPlaying)
+        }
+        let diskCache = cacheStore
+        audioEngine.onSessionPersistenceHint = { snapshot in
+            if let snapshot {
+                diskCache.savePlaybackSession(snapshot)
+            } else {
+                diskCache.clearPlaybackSession()
+            }
+        }
+
+        // Restore last playback queue & progress strictly in `.paused` state (zero auto-play or URL fetch).
+        if let savedSession = cacheStore.loadPlaybackSession() {
+            audioEngine.restorePausedSession(savedSession)
         }
 
         self.recentTrackCancellable = audioEngine.snapshotPublisher
@@ -397,9 +433,16 @@ public final class AppCoordinator {
 
     public func selectAudioQuality(_ quality: PreferredAudioQuality, reloadCurrentTrack: Bool = true) {
         preferredQuality = quality
+        audioEngine.invalidatePrefetchCache()
         showToast("音质已切换为：\(quality.displayTitle)")
         if reloadCurrentTrack && audioEngine.snapshot.currentTrack != nil {
             audioEngine.reloadCurrentTrackPreservingPosition()
+        }
+    }
+
+    public func persistPlaybackSession() {
+        if let session = audioEngine.currentSessionSnapshot() {
+            cacheStore.savePlaybackSession(session)
         }
     }
 
@@ -572,12 +615,18 @@ public final class AppCoordinator {
             lyricOffsets[trackID] = rounded
         }
         cacheStore.saveLyricOffsets(lyricOffsets)
+        if trackID == activeLyricsTrackID {
+            lyricsSync.updateLyricOffset(lyricOffset(for: trackID), engineTime: audioEngine.precisePlaybackTime())
+        }
         showToast("歌词时间微调：\(formattedLyricOffset(for: trackID))")
     }
 
     public func resetLyricOffset(for trackID: String) {
         lyricOffsets.removeValue(forKey: trackID)
         cacheStore.saveLyricOffsets(lyricOffsets)
+        if trackID == activeLyricsTrackID {
+            lyricsSync.updateLyricOffset(0, engineTime: audioEngine.precisePlaybackTime())
+        }
         showToast("歌词时间微调已恢复默认 (0.0s)")
     }
 
@@ -587,6 +636,16 @@ public final class AppCoordinator {
             return "0.0s"
         }
         return value > 0 ? String(format: "+%.1fs", value) : String(format: "%.1fs", value)
+    }
+
+    private func syncLyricsEngine(trackID: String?, document: ParsedLyricsDocument?) {
+        lyricsSync.updateDocument(
+            document,
+            trackID: trackID,
+            lyricOffset: lyricOffset(for: trackID),
+            engineTime: audioEngine.precisePlaybackTime(),
+            isActivelyPlaying: audioEngine.isActivelyPlayingAudio
+        )
     }
 
     // MARK: - Lyrics Loading & Caching
@@ -599,6 +658,7 @@ public final class AppCoordinator {
             activeLyricsTrackID = nil
             activeLyricsDocument = nil
             isLoadingLyrics = false
+            syncLyricsEngine(trackID: nil, document: nil)
             return
         }
 
@@ -606,13 +666,16 @@ public final class AppCoordinator {
 
         if track.rawId.hasPrefix("fixture-") {
             isLoadingLyrics = false
-            activeLyricsDocument = ParsedLyricsDocument(lines: [], kind: .empty, hasTranslation: false, sourceSummary: "测试流")
+            let doc = ParsedLyricsDocument(lines: [], kind: .empty, hasTranslation: false, sourceSummary: "测试流")
+            activeLyricsDocument = doc
+            syncLyricsEngine(trackID: track.id, document: doc)
             return
         }
 
         if !forceReload, let cached = lyricsCache[track.id] {
             isLoadingLyrics = false
             activeLyricsDocument = cached
+            syncLyricsEngine(trackID: track.id, document: cached)
             return
         }
 
@@ -620,6 +683,7 @@ public final class AppCoordinator {
             lyricsCache[track.id] = diskCached
             isLoadingLyrics = false
             activeLyricsDocument = diskCached
+            syncLyricsEngine(trackID: track.id, document: diskCached)
             return
         }
 
@@ -630,12 +694,14 @@ public final class AppCoordinator {
                 cacheStore.saveLyrics(parsed, forTrackID: track.id)
                 isLoadingLyrics = false
                 activeLyricsDocument = parsed
+                syncLyricsEngine(trackID: track.id, document: parsed)
                 return
             }
         }
 
         activeLyricsDocument = nil
         isLoadingLyrics = true
+        syncLyricsEngine(trackID: track.id, document: nil)
 
         lyricsFetchTask = Task { [weak self] in
             guard let self else { return }
@@ -651,6 +717,7 @@ public final class AppCoordinator {
                     self.activeLyricsDocument = parsed
                     self.isLoadingLyrics = false
                     self.lyricsErrorMessage = nil
+                    self.syncLyricsEngine(trackID: track.id, document: parsed)
                 }
             } catch is CancellationError {
                 return
@@ -734,6 +801,7 @@ public final class AppCoordinator {
         authStatuses[platform] = .loggedOut
         lastAuthRefresh[platform] = Date()
         cacheStore.clearPlatformCache(for: platform)
+        audioEngine.invalidatePrefetchCache()
         hydrateCachedPlaylistsForCurrentFilter()
         showToast("已退出 \(platform.displayName)")
     }

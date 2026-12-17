@@ -31,7 +31,7 @@ struct RootTabView: View {
             .tabBarMinimizeBehavior(.onScrollDown)
             .tabViewBottomAccessory {
                 MiniPlayerBarView(audioEngine: coordinator.audioEngine) {
-                    withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
+                    withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.44)) {
                         coordinator.isPresentingPlayerSheet = true
                     }
                 }
@@ -44,7 +44,7 @@ struct RootTabView: View {
                     .allowsHitTesting(false)
             }
             .allowsHitTesting(!coordinator.isPresentingPlayerSheet)
-            .animation(.spring(response: 0.40, dampingFraction: 0.86), value: coordinator.isPresentingPlayerSheet)
+            .animation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.44), value: coordinator.isPresentingPlayerSheet)
 
             if coordinator.isPresentingPlayerSheet {
                 FullScreenPlayerView(
@@ -52,7 +52,7 @@ struct RootTabView: View {
                     audioEngine: coordinator.audioEngine,
                     sleepTimer: coordinator.sleepTimer
                 ) {
-                    withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
+                    withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.44)) {
                         coordinator.isPresentingPlayerSheet = false
                     }
                 }

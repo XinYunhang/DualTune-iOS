@@ -461,7 +461,8 @@ struct FullScreenPlayerView: View {
 
             AppleMusicLyricsView(
                 coordinator: coordinator,
-                audioEngine: audioEngine,
+                lyricsSync: coordinator.lyricsSync,
+                currentTrack: snapshot.currentTrack,
                 isPausedForTransition: isDraggingDown || isModeTransitioning
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)

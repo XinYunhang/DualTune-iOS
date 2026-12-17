@@ -8,6 +8,7 @@ struct FluidArtworkBackgroundView: View {
     var isPaused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var palette: [Color] = Self.defaultPalette
 
     private static let defaultPalette: [Color] = [
@@ -18,9 +19,13 @@ struct FluidArtworkBackgroundView: View {
         Color(red: 0.16, green: 0.14, blue: 0.28)
     ]
 
+    private var isBackgroundSuspended: Bool {
+        reduceMotion || isPaused || scenePhase != .active
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: reduceMotion || isPaused)) { context in
-            let t = (reduceMotion || isPaused) ? 0.0 : context.date.timeIntervalSinceReferenceDate * 0.22
+        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: isBackgroundSuspended)) { context in
+            let t = isBackgroundSuspended ? 0.0 : context.date.timeIntervalSinceReferenceDate * 0.22
             let spots = makeColorSpots(phase: t)
 
             ZStack {

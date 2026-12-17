@@ -27,15 +27,13 @@ struct KaraokeRenderer: TextRenderer {
     var end: TimeInterval
     var config: KaraokeConfiguration
 
-    /// Lets the glow and the bounce draw outside the typographic bounds
-    /// without getting clipped.
+    /// Lets the bounce draw outside the typographic bounds without getting clipped.
     var displayPadding: EdgeInsets {
-        let glowPad = config.glowStrength > 0 ? config.glowRadius * 2.6 * 2 + 6 : 6
-        return EdgeInsets(
-            top: glowPad + config.bounceHeight * 1.3,
-            leading: glowPad,
-            bottom: glowPad,
-            trailing: glowPad
+        EdgeInsets(
+            top: 10 + config.bounceHeight * 1.4,
+            leading: 12,
+            bottom: 10,
+            trailing: 12
         )
     }
 
@@ -77,15 +75,6 @@ struct KaraokeRenderer: TextRenderer {
             // Moment the sweep passes this character's center.
             let charSung = start + centerFrac * (end - start)
 
-            // Glow envelope: lights up as the character is sung; after the line
-            // ends the afterglow fades out left-to-right with a stagger.
-            let attack = kSmoothstep(charSung - 0.05, charSung + config.glowAttack, time)
-            let releaseAt = end + Double(item.index) * config.releaseStagger
-            let release = time <= releaseAt
-                ? 1.0
-                : exp(-(time - releaseAt) / max(config.glowRelease, 0.01))
-            let glow = attack * release * config.glowStrength
-
             // Bounce envelope: rises when sung; after holding for `bounceHold`
             // each character falls back on its own with a damped oscillation.
             var lift = 0.0
@@ -123,13 +112,9 @@ struct KaraokeRenderer: TextRenderer {
                 continue
             }
 
-            // Fast Path 2: Fully sung glyph — direct draw with single subtle glow, zero drawLayer.
+            // Fast Path 2: Fully sung glyph — direct draw with zero per-frame CPU shadow blur.
             if localEdge >= r.width + 2 {
-                var litCtx = base
-                if glow > 0.02 {
-                    litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
-                }
-                litCtx.draw(item.slice)
+                base.draw(item.slice)
                 continue
             }
 
@@ -146,11 +131,7 @@ struct KaraokeRenderer: TextRenderer {
                 1.0
             )
 
-            var litCtx = base
-            if glow > 0.02 {
-                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
-            }
-            litCtx.drawLayer { (l: inout GraphicsContext) in
+            base.drawLayer { (l: inout GraphicsContext) in
                 l.draw(item.slice)
                 l.blendMode = .destinationIn
                 l.fill(

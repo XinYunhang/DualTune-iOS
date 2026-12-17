@@ -20,12 +20,11 @@ struct WordTimedKaraokeRenderer: TextRenderer {
     var config: KaraokeConfiguration
 
     var displayPadding: EdgeInsets {
-        let glowPad = config.glowStrength > 0 ? max(config.glowRadius, 4) * 3 + 6 : 6
-        return EdgeInsets(
-            top: glowPad + config.bounceHeight * 1.3,
-            leading: glowPad,
-            bottom: glowPad,
-            trailing: glowPad
+        EdgeInsets(
+            top: 10 + config.bounceHeight * 1.4,
+            leading: 12,
+            bottom: 10,
+            trailing: 12
         )
     }
 
@@ -115,13 +114,6 @@ struct WordTimedKaraokeRenderer: TextRenderer {
             let centerFrac = Double((item.cumInWord + r.width * 0.5) / spanWidth)
             let charSung = item.wordStart + centerFrac * duration
 
-            let attack = kSmoothstep(charSung - 0.04, charSung + min(config.glowAttack, duration + 0.18), time)
-            let releaseAt = fallbackEnd + Double(item.globalIndex) * min(config.releaseStagger, 0.04)
-            let release = time <= releaseAt
-                ? 1.0
-                : exp(-(time - releaseAt) / max(config.glowRelease, 0.01))
-            let glow = attack * release * config.glowStrength
-
             var lift = 0.0
             if config.bounceHeight > 0 || config.bounceScale > 0 {
                 let rise = kSmoothstep(charSung - 0.04, charSung + min(config.bounceRise, 0.24), time)
@@ -155,13 +147,9 @@ struct WordTimedKaraokeRenderer: TextRenderer {
                 continue
             }
 
-            // Fast Path 2: Fully sung glyph — direct draw with single subtle glow, zero offscreen drawLayer.
+            // Fast Path 2: Fully sung glyph — direct draw with zero per-frame CPU shadow blur.
             if localEdge >= r.width + 2 {
-                var litCtx = base
-                if glow > 0.02 {
-                    litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
-                }
-                litCtx.draw(item.slice)
+                base.draw(item.slice)
                 continue
             }
 
@@ -178,11 +166,7 @@ struct WordTimedKaraokeRenderer: TextRenderer {
                 1.0
             )
 
-            var litCtx = base
-            if glow > 0.02 {
-                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
-            }
-            litCtx.drawLayer { (l: inout GraphicsContext) in
+            base.drawLayer { (l: inout GraphicsContext) in
                 l.draw(item.slice)
                 l.blendMode = .destinationIn
                 l.fill(

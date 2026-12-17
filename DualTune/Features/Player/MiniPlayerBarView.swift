@@ -15,7 +15,27 @@ struct MiniPlayerBarView: View {
     }
 
     private var isInline: Bool {
-        placement == .inline
+        // Guard transient `nil` placement during system tab-bar reparenting so compact containers
+        // never briefly receive full-width expanded controls.
+        placement != .expanded
+    }
+
+    private var isInitialTrackLoading: Bool {
+        switch snapshot.status {
+        case .resolvingStream, .loading:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var showsPauseSymbol: Bool {
+        switch snapshot.status {
+        case .playing, .buffering:
+            return true
+        default:
+            return false
+        }
     }
 
     private var isTrialStream: Bool {
@@ -72,7 +92,7 @@ struct MiniPlayerBarView: View {
             .sensoryFeedback(.impact(weight: .light), trigger: openHapticTrigger)
 
             HStack(spacing: isInline ? 6 : 12) {
-                if snapshot.status.isBusyLoading {
+                if isInitialTrackLoading {
                     ProgressView()
                         .controlSize(.small)
                         .frame(width: 30, height: 30)
@@ -81,9 +101,10 @@ struct MiniPlayerBarView: View {
                         controlHapticTrigger += 1
                         audioEngine.togglePlayPause()
                     } label: {
-                        Image(systemName: snapshot.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: showsPauseSymbol ? "pause.fill" : "play.fill")
                             .font(.system(size: isInline ? 16 : 18, weight: .semibold))
                             .foregroundStyle(hasPlayableItem ? Color.primary : Color.secondary)
+                            .contentTransition(.symbolEffect(.replace.offUp.byLayer))
                             .frame(width: 30, height: 30)
                             .contentShape(Rectangle())
                     }

@@ -18,6 +18,7 @@ public final class AudioFileCacheManager: @unchecked Sendable {
     private let lock = NSLock()
     private var activeTask: Task<Void, Never>?
     private var activeKey: String?
+    private var generation: UInt64 = 0
 
     public init(
         maxCapacityBytes: Int64 = AudioFileCacheManager.defaultMaxCapacityBytes,
@@ -115,7 +116,7 @@ public final class AudioFileCacheManager: @unchecked Sendable {
 
         let ext = normalizedExtension(stream.fileExtension ?? "flac")
         let isLossless = ext == "flac" || stream.quality == .lossless || stream.quality == .hiRes
-        guard isLossless else { return }
+        guard isLossless, ["flac", "mp3", "m4a"].contains(ext) else { return }
 
         if cachedFileURL(forTrackID: track.id, quality: stream.quality, fileExtension: ext) != nil {
             return
@@ -131,10 +132,12 @@ public final class AudioFileCacheManager: @unchecked Sendable {
         }
         let previous = activeTask
         activeKey = key
+        generation &+= 1
+        let token = generation
         let created = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             await self.performDownload(
-                key: key,
+                token: token,
                 trackID: track.id,
                 stream: stream,
                 ext: ext,
@@ -177,14 +180,14 @@ public final class AudioFileCacheManager: @unchecked Sendable {
     // MARK: - Internal Download & LRU Pipeline
 
     private func performDownload(
-        key: String,
+        token: UInt64,
         trackID: String,
         stream: PlayableStream,
         ext: String,
         destinationURL: URL
     ) async {
         defer {
-            clearActiveTaskIfMatching(key: key)
+            clearActiveTaskIfMatching(token: token)
         }
 
         // Yield 2.0s so active stream startup buffering completes without network contention.
@@ -205,10 +208,10 @@ public final class AudioFileCacheManager: @unchecked Sendable {
             }
 
             guard !Task.isCancelled else { return }
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 || http.value(forHTTPHeaderField: "Content-Range") != nil {
                 logger.warn(
                     category: .audio,
-                    "Skipped caching lossless audio due to HTTP error",
+                    "Skipped caching lossless audio due to incomplete HTTP response",
                     metadata: ["trackId": trackID, "http": "\(http.statusCode)"]
                 )
                 return
@@ -217,11 +220,13 @@ public final class AudioFileCacheManager: @unchecked Sendable {
             let fm = FileManager.default
             guard let attrs = try? fm.attributesOfItem(atPath: tempURL.path),
                   let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
-                  fileSize > Self.minimumValidFileBytes else {
+                  fileSize > Self.minimumValidFileBytes, fileSize <= maxCapacityBytes,
+                  response.expectedContentLength < 0 || response.expectedContentLength == fileSize,
+                  Self.hasAudioHeader(at: tempURL, ext: ext) else {
                 return
             }
 
-            moveDownloadedFileAndEvictLRU(tempURL: tempURL, destinationURL: destinationURL)
+            try moveDownloadedFileAndEvictLRU(tempURL: tempURL, destinationURL: destinationURL, token: token)
 
             let sizeMB = String(format: "%.1f", Double(fileSize) / (1024.0 * 1024.0))
             logger.info(
@@ -245,16 +250,31 @@ public final class AudioFileCacheManager: @unchecked Sendable {
         }
     }
 
-    private func moveDownloadedFileAndEvictLRU(tempURL: URL, destinationURL: URL) {
+    private static func hasAudioHeader(at url: URL, ext: String) -> Bool {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 12), data.count == 12 else { return false }
+        switch ext {
+        case "flac": return data.starts(with: "fLaC".utf8)
+        case "m4a": return data.dropFirst(4).starts(with: "ftyp".utf8)
+        case "mp3": return data.starts(with: "ID3".utf8) || (data[0] == 0xff && data[1] & 0xe0 == 0xe0)
+        default: return false
+        }
+    }
+
+    private func moveDownloadedFileAndEvictLRU(tempURL: URL, destinationURL: URL, token: UInt64) throws {
         lock.lock()
         defer { lock.unlock() }
 
+        // A clear or a newer download invalidates even a completed request awaiting the lock.
+        guard activeKey != nil, generation == token else { throw CancellationError() }
         let fm = FileManager.default
-        try? fm.createDirectory(at: cacheDirectoryURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cacheDirectoryURL, withIntermediateDirectories: true)
         if fm.fileExists(atPath: destinationURL.path) {
-            try? fm.removeItem(at: destinationURL)
+            _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: destinationURL)
         }
-        try? fm.moveItem(at: tempURL, to: destinationURL)
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destinationURL.path)
         evictLRUUnlocked()
     }
@@ -314,9 +334,9 @@ public final class AudioFileCacheManager: @unchecked Sendable {
         return total
     }
 
-    private func clearActiveTaskIfMatching(key: String) {
+    private func clearActiveTaskIfMatching(token: UInt64) {
         lock.lock()
-        if activeKey == key {
+        if generation == token {
             activeTask = nil
             activeKey = nil
         }

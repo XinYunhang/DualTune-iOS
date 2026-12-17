@@ -173,6 +173,7 @@ public final class AppCoordinator {
 
     // MARK: - Local History & Favorites
 
+    public private(set) var currentTrackID: String?
     public private(set) var recentTracks: [Track] = []
     public private(set) var searchHistory: [String] = []
     public private(set) var favoriteTrackIDs: Set<String> = []
@@ -317,7 +318,9 @@ public final class AppCoordinator {
 
         self.recentTrackCancellable = audioEngine.snapshotPublisher
             .map(\.currentTrack)
+            .removeDuplicates { $0?.id == $1?.id }
             .sink { [weak self] track in
+                self?.currentTrackID = track?.id
                 guard let track else { return }
                 Task { @MainActor [weak self] in
                     self?.recordRecentTrackIfNeeded(track)

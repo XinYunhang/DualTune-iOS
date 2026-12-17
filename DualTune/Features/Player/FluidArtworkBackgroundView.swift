@@ -3,7 +3,11 @@ import UIKit
 
 /// Pure SwiftUI `MeshGradient` ambient backdrop inspired by `aviwad/LyricFever` (`ColorSpot` drift)
 /// and `1orgar/amr-client-ios` (`AmbientBackdropView` Reduce Motion handling).
-struct FluidArtworkBackgroundView: View {
+struct FluidArtworkBackgroundView: View, Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.artworkURL == rhs.artworkURL
+    }
+
     let artworkURL: URL?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

@@ -19,7 +19,6 @@ struct ProfileSheetView: View {
     @State private var isDeveloperToolsExpanded: Bool = false
     @State private var audioCacheSizeText: String = ""
     @State private var devHapticTrigger: Int = 0
-    @State private var isPresentingExpressiveSandbox: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -85,14 +84,6 @@ struct ProfileSheetView: View {
 
                 Section {
                     DisclosureGroup("开发者工具", isExpanded: $isDeveloperToolsExpanded) {
-                        Button {
-                            devHapticTrigger += 1
-                            isPresentingExpressiveSandbox = true
-                        } label: {
-                            Label("Expressive 动效沙盒", systemImage: "sparkles")
-                        }
-                        .sensoryFeedback(.impact(weight: .light), trigger: devHapticTrigger)
-
                         NavigationLink {
                             LogConsoleView(logger: coordinator.logger)
                         } label: {
@@ -145,9 +136,6 @@ struct ProfileSheetView: View {
             }
             .sheet(item: $cookieSheetTarget) { target in
                 ManualCookieSheetView(coordinator: coordinator, platform: target.platform)
-            }
-            .fullScreenCover(isPresented: $isPresentingExpressiveSandbox) {
-                ExpressivePlayerSandboxView()
             }
         }
     }

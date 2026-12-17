@@ -11,7 +11,7 @@
 
 import SwiftUI
 
-/// All tunable parameters of the karaoke effect — colors, sweep, glow and
+/// All tunable parameters of the karaoke effect — colors, sweep and
 /// per-character bounce. The defaults reproduce the feel of Apple Music's
 /// karaoke lyrics.
 public struct KaraokeConfiguration: Sendable {
@@ -22,28 +22,12 @@ public struct KaraokeConfiguration: Sendable {
     public var dimColor: Color
     /// Color the text is revealed with as it is sung.
     public var litColor: Color
-    /// Color of the glow around freshly sung characters.
-    public var glowColor: Color
 
     // MARK: Sweep
 
     /// Width in points of the soft lit/dim transition band.
     /// `nil` adapts to the text: `min(totalWidth * 0.6, 34)`.
     public var feather: CGFloat?
-
-    // MARK: Glow
-
-    /// Seconds the glow takes to light up after the sweep passes a character.
-    public var glowAttack: TimeInterval
-    /// Exponential decay time constant (seconds) of the afterglow.
-    public var glowRelease: TimeInterval
-    /// Overall glow intensity multiplier. `0` disables the glow.
-    public var glowStrength: Double
-    /// Radius in points of the inner sharp glow; the outer soft glow is ~2.6×.
-    public var glowRadius: CGFloat
-    /// Left-to-right stagger (seconds per character) of the afterglow fade-out
-    /// once the line ends.
-    public var releaseStagger: TimeInterval
 
     // MARK: Per-character bounce
 
@@ -65,13 +49,7 @@ public struct KaraokeConfiguration: Sendable {
     public init(
         dimColor: Color = .white.opacity(0.45),
         litColor: Color = .white,
-        glowColor: Color = .white,
         feather: CGFloat? = nil,
-        glowAttack: TimeInterval = 0.35,
-        glowRelease: TimeInterval = 0.35,
-        glowStrength: Double = 1.0,
-        glowRadius: CGFloat = 4,
-        releaseStagger: TimeInterval = 0.09,
         bounceHeight: CGFloat = 1.4,
         bounceScale: CGFloat = 0.012,
         bounceRise: TimeInterval = 0.30,
@@ -81,13 +59,7 @@ public struct KaraokeConfiguration: Sendable {
     ) {
         self.dimColor = dimColor
         self.litColor = litColor
-        self.glowColor = glowColor
         self.feather = feather
-        self.glowAttack = glowAttack
-        self.glowRelease = glowRelease
-        self.glowStrength = glowStrength
-        self.glowRadius = glowRadius
-        self.releaseStagger = releaseStagger
         self.bounceHeight = bounceHeight
         self.bounceScale = bounceScale
         self.bounceRise = bounceRise

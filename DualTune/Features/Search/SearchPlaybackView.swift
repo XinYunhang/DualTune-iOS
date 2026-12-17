@@ -4,7 +4,6 @@ import SwiftUI
 /// and 48x48 rounded-artwork song rows.
 struct SearchPlaybackView: View {
     @Bindable var coordinator: AppCoordinator
-    @ObservedObject var audioEngine: StreamAudioEngine
 
     var body: some View {
         NavigationStack {
@@ -176,7 +175,7 @@ struct SearchPlaybackView: View {
     }
 
     private func trackRow(_ track: Track) -> some View {
-        let isCurrent = audioEngine.snapshot.currentTrack?.id == track.id
+        let isCurrent = coordinator.currentTrackID == track.id
         return HStack(spacing: 12) {
             Button {
                 coordinator.playTrackFromSearch(track)

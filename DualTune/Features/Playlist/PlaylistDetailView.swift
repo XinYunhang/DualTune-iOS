@@ -5,7 +5,7 @@ import SwiftUI
 struct PlaylistDetailView: View {
     let playlist: Playlist
     @Bindable var coordinator: AppCoordinator
-    @ObservedObject var audioEngine: StreamAudioEngine
+    let audioEngine: StreamAudioEngine
 
     @State private var tracks: [Track] = []
     @State private var isLoading = false
@@ -124,7 +124,7 @@ struct PlaylistDetailView: View {
     }
 
     private func trackRow(track: Track, index: Int) -> some View {
-        let isCurrent = audioEngine.snapshot.currentTrack?.id == track.id
+        let isCurrent = coordinator.currentTrackID == track.id
         return HStack(spacing: 12) {
             Button {
                 coordinator.playPlaylistTracks(tracks, startIndex: index)

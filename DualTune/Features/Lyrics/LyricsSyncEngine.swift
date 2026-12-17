@@ -206,9 +206,7 @@ public final class LyricsSyncEngine {
         if activeBreathingIndex != nil {
             activeBreathingIndex = nil
         }
-        if activeLineIndex != index {
-            activeLineIndex = index
-        }
+        activeLineIndex = index
 
         // Unconditionally snap clock to tapped target (never blocked by anti-backward slew).
         clock.reanchor(engineTime: targetAudioTime, isPlaying: isClockRunning, forceSnap: true, at: now)

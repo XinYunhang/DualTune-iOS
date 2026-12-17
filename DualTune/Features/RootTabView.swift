@@ -21,10 +21,7 @@ struct RootTabView: View {
             }
 
             Tab("搜索", systemImage: "magnifyingglass", value: RootTab.search) {
-                SearchPlaybackView(
-                    coordinator: coordinator,
-                    audioEngine: coordinator.audioEngine
-                )
+                SearchPlaybackView(coordinator: coordinator)
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)

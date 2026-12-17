@@ -65,6 +65,8 @@ struct AppleMusicLyricsView: View {
         }
         .onDisappear {
             scrollReturnTask?.cancel()
+            scrollReturnTask = nil
+            isUserScrolling = false
             lyricsSync.setViewActive(false)
         }
     }
@@ -202,7 +204,6 @@ struct AppleMusicLyricsView: View {
                                     configuration: KaraokeConfiguration(
                                         dimColor: .white.opacity(0.38),
                                         litColor: .white,
-                                        glowColor: .white,
                                         bounceHeight: 1.2,
                                         bounceScale: 0.010
                                     )
@@ -241,22 +242,23 @@ struct AppleMusicLyricsView: View {
 
     private func handleScrollPhaseChange(_ phase: ScrollPhase, proxy: ScrollViewProxy) {
         switch phase {
-        case .tracking, .interacting, .decelerating:
+        case .tracking, .interacting:
             scrollReturnTask?.cancel()
+            scrollReturnTask = nil
             if !isUserScrolling {
                 isUserScrolling = true
             }
-        case .idle:
-            scrollReturnTask?.cancel()
-            scrollReturnTask = Task {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+        case .decelerating, .idle:
+            // Start on release, without restarting the delay when momentum ends.
+            guard isUserScrolling, scrollReturnTask == nil else { return }
+            scrollReturnTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2.5))
                 guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    withAnimation(.smooth(duration: 0.45)) {
-                        isUserScrolling = false
-                        if let activeLineID {
-                            proxy.scrollTo(activeLineID, anchor: .center)
-                        }
+                scrollReturnTask = nil
+                withAnimation(.smooth(duration: 0.45)) {
+                    isUserScrolling = false
+                    if let activeLineID {
+                        proxy.scrollTo(activeLineID, anchor: .center)
                     }
                 }
             }

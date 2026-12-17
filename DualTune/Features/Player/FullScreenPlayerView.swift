@@ -12,10 +12,9 @@ private enum PlayerDisplayMode: Equatable, Sendable {
 struct FullScreenPlayerView: View {
     @Bindable var coordinator: AppCoordinator
     @ObservedObject var audioEngine: StreamAudioEngine
-    @ObservedObject var sleepTimer: SleepTimerManager
+    let sleepTimer: SleepTimerManager
 
     @Namespace private var modeNamespace
-    @StateObject private var volumeController = SystemVolumeController()
 
     @State private var displayMode: PlayerDisplayMode = .nowPlaying
     @State private var isShowingCustomTimerSheet = false
@@ -48,6 +47,7 @@ struct FullScreenPlayerView: View {
     var body: some View {
         ZStack {
             FluidArtworkBackgroundView(artworkURL: snapshot.currentTrack?.coverURL)
+                .equatable()
                 .ignoresSafeArea(.all)
 
             VStack(spacing: 0) {
@@ -83,12 +83,6 @@ struct FullScreenPlayerView: View {
                     .padding(.horizontal, 24)
             }
             .padding(.bottom, 12)
-        }
-        .overlay {
-            HiddenMPVolumeView(controller: volumeController)
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
-                .opacity(0.001)
         }
         .preferredColorScheme(.dark)
         .task(id: snapshot.currentTrack?.id) {
@@ -133,16 +127,7 @@ struct FullScreenPlayerView: View {
             Spacer()
         }
         .overlay(alignment: .trailing) {
-            if sleepTimer.isActive {
-                HStack(spacing: 4) {
-                    Image(systemName: "moon.fill")
-                        .font(.system(size: 10))
-                    Text(sleepTimer.formattedRemaining ?? "本曲后")
-                        .monospacedDigit()
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.55))
-            }
+            SleepCountdownView(sleepTimer: sleepTimer)
         }
         .padding(.top, 8)
         .padding(.bottom, 10)
@@ -245,42 +230,11 @@ struct FullScreenPlayerView: View {
                 Label("音质选择（\(coordinator.preferredQuality.shortLabel)）", systemImage: "hifispeaker")
             }
 
-            Menu {
-                Button {
-                    sleepTimer.cancel()
-                } label: {
-                    if sleepTimer.activeOption == .off {
-                        Label("关闭定时", systemImage: "checkmark")
-                    } else {
-                        Text("关闭定时")
-                    }
-                }
-
-                ForEach(SleepTimerOption.presets) { option in
-                    Button {
-                        sleepTimer.start(option: option)
-                    } label: {
-                        if sleepTimer.activeOption == option {
-                            Label(option.displayTitle, systemImage: "checkmark")
-                        } else {
-                            Text(option.displayTitle)
-                        }
-                    }
-                }
-
-                Divider()
-
-                Button {
-                    if case let .custom(mins) = sleepTimer.activeOption {
-                        customMinutesDraft = mins
-                    }
-                    isShowingCustomTimerSheet = true
-                } label: {
-                    Label("自定义时长...", systemImage: "slider.horizontal.3")
-                }
-            } label: {
-                Label("定时关闭", systemImage: "moon.zzz")
-            }
+            SleepOptionsMenu(
+                sleepTimer: sleepTimer,
+                customMinutesDraft: $customMinutesDraft,
+                isShowingCustomTimerSheet: $isShowingCustomTimerSheet
+            )
 
             Menu {
                 ForEach(PlaybackQueueMode.allCases, id: \.self) { mode in
@@ -389,12 +343,8 @@ struct FullScreenPlayerView: View {
                 .foregroundStyle(Color.orange)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-        } else if sleepTimer.isFadingOut {
-            Text("定时淡出中（音量 \(Int(snapshot.volume * 100))%），暂停后自动恢复")
-                .font(.caption)
-                .foregroundStyle(Color.white.opacity(0.75))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            SleepFadeNotice(sleepTimer: sleepTimer, volume: snapshot.volume)
         }
     }
 
@@ -507,7 +457,7 @@ struct FullScreenPlayerView: View {
             transportSection
                 .padding(.top, 16)
 
-            volumeSection
+            PlayerVolumeBarView()
                 .padding(.top, 16)
                 .padding(.bottom, 12)
         }
@@ -607,29 +557,6 @@ struct FullScreenPlayerView: View {
             .buttonStyle(.plain)
             .disabled(snapshot.queue.isEmpty)
             .sensoryFeedback(.impact(weight: .medium), trigger: nextBounceTrigger)
-        }
-    }
-
-    private var volumeSection: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.60))
-
-            FlatCapsuleSlider(
-                progress: Double(volumeController.volume),
-                isEnabled: true,
-                onEditingChanged: { editing in
-                    volumeController.isUserDragging = editing
-                },
-                onValueChanged: { ratio in
-                    volumeController.setSystemVolume(Float(ratio))
-                }
-            )
-
-            Image(systemName: "speaker.wave.3.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.60))
         }
     }
 
@@ -1064,5 +991,115 @@ private struct CustomSleepTimerSheet: View {
         }
         .buttonStyle(.bordered)
         .font(.subheadline.monospacedDigit())
+    }
+}
+
+private struct PlayerVolumeBarView: View {
+    @StateObject private var volumeController = SystemVolumeController()
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.60))
+
+            FlatCapsuleSlider(
+                progress: Double(volumeController.volume),
+                isEnabled: true,
+                onEditingChanged: { editing in
+                    volumeController.isUserDragging = editing
+                },
+                onValueChanged: { ratio in
+                    volumeController.setSystemVolume(Float(ratio))
+                }
+            )
+
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.60))
+        }
+        .overlay {
+            HiddenMPVolumeView(controller: volumeController)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .opacity(0.001)
+        }
+    }
+}
+
+private struct SleepCountdownView: View {
+    @ObservedObject var sleepTimer: SleepTimerManager
+
+    var body: some View {
+        if sleepTimer.isActive {
+            HStack(spacing: 4) {
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 10))
+                Text(sleepTimer.formattedRemaining ?? "本曲后")
+                    .monospacedDigit()
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.55))
+        }
+    }
+}
+
+private struct SleepFadeNotice: View {
+    @ObservedObject var sleepTimer: SleepTimerManager
+    let volume: Float
+
+    var body: some View {
+        if sleepTimer.isFadingOut {
+            Text("定时淡出中（音量 \(Int(volume * 100))%），暂停后自动恢复")
+                .font(.caption)
+                .foregroundStyle(Color.white.opacity(0.75))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct SleepOptionsMenu: View {
+    @ObservedObject var sleepTimer: SleepTimerManager
+    @Binding var customMinutesDraft: Int
+    @Binding var isShowingCustomTimerSheet: Bool
+
+    var body: some View {
+        Menu {
+            Button {
+                sleepTimer.cancel()
+            } label: {
+                if sleepTimer.activeOption == .off {
+                    Label("关闭定时", systemImage: "checkmark")
+                } else {
+                    Text("关闭定时")
+                }
+            }
+
+            ForEach(SleepTimerOption.presets) { option in
+                Button {
+                    sleepTimer.start(option: option)
+                } label: {
+                    if sleepTimer.activeOption == option {
+                        Label(option.displayTitle, systemImage: "checkmark")
+                    } else {
+                        Text(option.displayTitle)
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                if case let .custom(mins) = sleepTimer.activeOption {
+                    customMinutesDraft = mins
+                }
+                isShowingCustomTimerSheet = true
+            } label: {
+                Label("自定义时长...", systemImage: "slider.horizontal.3")
+            }
+        } label: {
+            Label("定时关闭", systemImage: "moon.zzz")
+        }
     }
 }

@@ -28,9 +28,9 @@ private final class PrefetchTaskBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func removeInFlightTask(forKey key: String) {
+    func removeInFlightTask(_ task: Task<PlayableStream, Error>, forKey key: String) {
         lock.lock()
-        inFlightResolves.removeValue(forKey: key)
+        if inFlightResolves[key] == task { inFlightResolves.removeValue(forKey: key) }
         lock.unlock()
     }
 
@@ -49,7 +49,7 @@ private final class PrefetchTaskBox: @unchecked Sendable {
     }
 }
 
-/// Strictly in-memory next-track pre-resolver and `AVURLAsset` warmer with 3-minute TTL.
+/// Strictly in-memory next-track pre-resolver and `AVURLAsset` warmer with expiry-aware reuse.
 ///
 /// Architectural boundary: stream URLs NEVER touch disk; when the active track buffers bandwidth,
 /// background prefetch pauses automatically without discarding valid resolved entries.
@@ -61,7 +61,7 @@ public final class StreamPrefetcher {
         let resolvedAt: Date
 
         var isValid: Bool {
-            Date().timeIntervalSince(resolvedAt) < 180.0
+            NextTrackWindow.valid(resolved: resolvedAt, expires: stream.expiresAt, now: Date())
         }
     }
 
@@ -108,7 +108,7 @@ public final class StreamPrefetcher {
             try await resolver(track)
         }
         taskBox.setInFlightTask(resolveTask, forKey: key)
-        defer { taskBox.removeInFlightTask(forKey: key) }
+        defer { taskBox.removeInFlightTask(resolveTask, forKey: key) }
 
         let stream = try await resolveTask.value
         let asset = assetBuilder(stream)
@@ -120,13 +120,15 @@ public final class StreamPrefetcher {
         track: Track,
         qualityKey: String,
         resolver: @escaping StreamURLResolver,
-        assetBuilder: @escaping @MainActor (PlayableStream) -> AVURLAsset
+        assetBuilder: @escaping @MainActor (PlayableStream) -> AVURLAsset,
+        onReady: @escaping @MainActor (PlayableStream) -> Void
     ) {
         guard !track.rawId.hasPrefix("fixture-") else { return }
 
         pruneExpired()
         let key = cacheKey(trackID: track.id, qualityKey: qualityKey)
         if let existing = cachedEntries[key], existing.isValid {
+            onReady(existing.stream)
             return
         }
         if taskBox.inFlightTask(forKey: key) != nil {
@@ -139,11 +141,12 @@ public final class StreamPrefetcher {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled, let self, self.generation == expectedGen else { return }
 
+            guard self.taskBox.inFlightTask(forKey: key) == nil else { return }
             let resolveTask = Task<PlayableStream, Error> {
                 try await resolver(track)
             }
             self.taskBox.setInFlightTask(resolveTask, forKey: key)
-            defer { self.taskBox.removeInFlightTask(forKey: key) }
+            defer { self.taskBox.removeInFlightTask(resolveTask, forKey: key) }
 
             do {
                 let stream = try await resolveTask.value
@@ -153,6 +156,7 @@ public final class StreamPrefetcher {
                     CachedEntry(stream: stream, asset: asset, resolvedAt: Date()),
                     forKey: key
                 )
+                onReady(stream)
                 self.logger.debug(
                     category: .audio,
                     "Prefetched next track stream in memory",

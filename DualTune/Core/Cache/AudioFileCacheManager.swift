@@ -18,6 +18,7 @@ public final class AudioFileCacheManager: @unchecked Sendable {
     private let lock = NSLock()
     private var activeTask: Task<Void, Never>?
     private var activeKey: String?
+    private var speculativeTrackID: String?
     private var generation: UInt64 = 0
 
     public init(
@@ -107,7 +108,7 @@ public final class AudioFileCacheManager: @unchecked Sendable {
 
     /// Enqueues a background download for remote lossless/FLAC streams after yielding bandwidth for active startup.
     /// Downloads to a temporary file and atomically moves into `DualTuneAudioCache/` once complete.
-    public func enqueueBackgroundCacheIfNeeded(track: Track, stream: PlayableStream) {
+    public func enqueueBackgroundCacheIfNeeded(track: Track, stream: PlayableStream, onlyIfIdle: Bool = false) {
         guard !track.rawId.hasPrefix("fixture-"),
               !stream.isTrial,
               !stream.url.isFileURL else {
@@ -126,12 +127,13 @@ public final class AudioFileCacheManager: @unchecked Sendable {
         let destURL = fileURL(forTrackID: track.id, quality: stream.quality, fileExtension: ext)
 
         lock.lock()
-        if activeKey == key, activeTask != nil {
+        if activeTask != nil && (activeKey == key || onlyIfIdle) {
             lock.unlock()
             return
         }
         let previous = activeTask
         activeKey = key
+        speculativeTrackID = onlyIfIdle ? track.id : nil
         generation &+= 1
         let token = generation
         let created = Task.detached(priority: .utility) { [weak self] in
@@ -149,6 +151,22 @@ public final class AudioFileCacheManager: @unchecked Sendable {
 
         previous?.cancel()
     }
+
+    /// Prioritize the current track. Promote a matching download when the queue advances.
+    func cancelPrefetch(unlessPlaying trackID: String? = nil) {
+        lock.lock()
+        guard let speculativeTrackID else { lock.unlock(); return }
+        self.speculativeTrackID = nil
+        if speculativeTrackID == trackID { lock.unlock(); return }
+        let task = activeTask
+        activeTask = nil
+        activeKey = nil
+        generation &+= 1
+        lock.unlock()
+        task?.cancel()
+    }
+
+    var hasActiveDownload: Bool { lock.withLock { activeTask != nil } }
 
     // MARK: - Storage Management
 
@@ -168,6 +186,7 @@ public final class AudioFileCacheManager: @unchecked Sendable {
         let running = activeTask
         activeTask = nil
         activeKey = nil
+        speculativeTrackID = nil
         let fm = FileManager.default
         try? fm.removeItem(at: cacheDirectoryURL)
         try? fm.createDirectory(at: cacheDirectoryURL, withIntermediateDirectories: true)
@@ -339,6 +358,7 @@ public final class AudioFileCacheManager: @unchecked Sendable {
         if generation == token {
             activeTask = nil
             activeKey = nil
+            speculativeTrackID = nil
         }
         lock.unlock()
     }

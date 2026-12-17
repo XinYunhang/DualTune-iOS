@@ -289,7 +289,7 @@ public final class AppCoordinator {
                 engineRef?.precisePlaybackTime() ?? 0
             },
             seekHandler: { [weak engineRef] target in
-                engineRef?.seek(to: target)
+                engineRef?.seek(to: target, source: "lyricTap")
             }
         )
 
@@ -432,7 +432,7 @@ public final class AppCoordinator {
     }
 
     public func seek(to time: TimeInterval) async {
-        audioEngine.seek(to: time)
+        audioEngine.seek(to: time, source: "coordinator")
     }
 
     public func selectAudioQuality(_ quality: PreferredAudioQuality, reloadCurrentTrack: Bool = true) {

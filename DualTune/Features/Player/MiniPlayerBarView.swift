@@ -71,36 +71,35 @@ struct MiniPlayerBarView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: isInline ? 1 : 2) {
-                        HStack(spacing: 5) {
+                    // The system accessory already provides its own vertical insets.
+                    // Reserve both baselines even in the smaller inline capsule.
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 3) {
                             Text(snapshot.currentTrack?.title ?? "未在播放")
-                                .font(isInline ? .caption.bold() : .subheadline.bold())
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1)
-
+                                .font(.system(size: isInline ? 12 : 14, weight: .bold))
+                                .foregroundStyle(.primary)
                             if isTrialStream {
                                 Text("试听")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.orange.opacity(0.20))
-                                    .foregroundStyle(Color.orange)
-                                    .clipShape(Capsule())
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize()
                             }
                         }
-
+                        .frame(height: isInline ? 15 : 18)
                         Text(snapshot.currentTrack?.artistDisplay ?? "选择歌曲开始播放")
-                            .font(isInline ? .caption2 : .caption)
-                            .foregroundStyle(.secondary)
-                            .truncationMode(.tail)
-                            .lineLimit(1)
+                            .font(.system(size: isInline ? 10 : 12, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.72))
+                            .frame(maxWidth: .infinity, minHeight: isInline ? 13 : 15, alignment: .leading)
                     }
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(snapshot.currentTrack?.title ?? "未在播放")，\(snapshot.currentTrack?.artistDisplay ?? "选择歌曲开始播放")")
             .sensoryFeedback(.impact(weight: .light), trigger: openHapticTrigger)
 
             HStack(spacing: isInline ? 6 : 12) {
@@ -146,6 +145,6 @@ struct MiniPlayerBarView: View {
             .sensoryFeedback(.impact(weight: .light), trigger: nextTrigger)
         }
         .padding(.horizontal, isInline ? 10 : 14)
-        .padding(.vertical, isInline ? 5 : 8)
+        .frame(height: isInline ? 30 : 38, alignment: .center)
     }
 }

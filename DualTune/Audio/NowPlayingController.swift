@@ -23,7 +23,7 @@ public final class NowPlayingController {
     private let logger: AppLogger
     private let artworkTaskBox = ArtworkTaskBox()
 
-    private var commandsConfigured = false
+    private var commandTargets: [(MPRemoteCommand, Any)] = []
     private var lastSyncedTrackID: String?
     private var lastSyncedIsPlaying: Bool?
     private var lastSyncedDuration: TimeInterval = 0
@@ -126,54 +126,65 @@ public final class NowPlayingController {
 
     // MARK: - Remote Command Center
 
+    func resetMediaServices() {
+        for (command, token) in commandTargets { command.removeTarget(token) }
+        commandTargets.removeAll()
+        clear()
+        configureRemoteCommandsIfNeeded()
+    }
+
     private func configureRemoteCommandsIfNeeded() {
-        guard !commandsConfigured else { return }
-        commandsConfigured = true
+        guard commandTargets.isEmpty else { return }
 
         let center = MPRemoteCommandCenter.shared()
 
         center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        let playToken = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemotePlay()
             }
             return .success
         }
+        commandTargets.append((center.playCommand, playToken))
 
         center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemotePause()
             }
             return .success
         }
+        commandTargets.append((center.pauseCommand, pauseToken))
 
         center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        let togglePlayPauseToken = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemoteToggle()
             }
             return .success
         }
+        commandTargets.append((center.togglePlayPauseCommand, togglePlayPauseToken))
 
         center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        let nextTrackToken = center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemoteNext()
             }
             return .success
         }
+        commandTargets.append((center.nextTrackCommand, nextTrackToken))
 
         center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        let previousTrackToken = center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleRemotePrevious()
             }
             return .success
         }
+        commandTargets.append((center.previousTrackCommand, previousTrackToken))
 
         center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        let changePlaybackPositionToken = center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
@@ -183,6 +194,7 @@ public final class NowPlayingController {
             }
             return .success
         }
+        commandTargets.append((center.changePlaybackPositionCommand, changePlaybackPositionToken))
 
         logger.info(category: .audio, "Configured MPRemoteCommandCenter transport controls")
     }

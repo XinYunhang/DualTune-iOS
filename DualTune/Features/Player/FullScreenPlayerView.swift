@@ -498,7 +498,7 @@ struct FullScreenPlayerView: View {
                 isTrialStream: isTrialStream,
                 qualityBadgeLabel: activeQualityBadgeLabel,
                 onSeekCommitted: { target in
-                    audioEngine.seek(to: target)
+                    audioEngine.seek(to: target, source: "progressSlider")
                 }
             )
 

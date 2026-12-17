@@ -7,7 +7,8 @@ struct MiniPlayerBarView: View {
     let onTap: () -> Void
 
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
-    @State private var controlHapticTrigger: Int = 0
+    @State private var playTrigger: Int = 0
+    @State private var nextTrigger = 0
     @State private var openHapticTrigger: Int = 0
 
     private var snapshot: PlaybackSnapshot {
@@ -92,33 +93,33 @@ struct MiniPlayerBarView: View {
             .sensoryFeedback(.impact(weight: .light), trigger: openHapticTrigger)
 
             HStack(spacing: isInline ? 6 : 12) {
-                if isInitialTrackLoading {
-                    ProgressView()
-                        .controlSize(.small)
+                Button {
+                    playTrigger += 1
+                    audioEngine.togglePlayPause()
+                } label: {
+                    Image(systemName: showsPauseSymbol ? "pause.fill" : "play.fill")
+                        .font(.system(size: isInline ? 16 : 18, weight: .semibold))
+                        .foregroundStyle(hasPlayableItem ? Color.primary : Color.secondary)
+                        .contentTransition(.symbolEffect(.replace))
+                        .opacity(isInitialTrackLoading ? 0 : 1)
                         .frame(width: 30, height: 30)
-                } else {
-                    Button {
-                        controlHapticTrigger += 1
-                        audioEngine.togglePlayPause()
-                    } label: {
-                        Image(systemName: showsPauseSymbol ? "pause.fill" : "play.fill")
-                            .font(.system(size: isInline ? 16 : 18, weight: .semibold))
-                            .foregroundStyle(hasPlayableItem ? Color.primary : Color.secondary)
-                            .contentTransition(.symbolEffect(.replace.offUp.byLayer))
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!hasPlayableItem)
+                        .overlay {
+                            if isInitialTrackLoading { ProgressView().controlSize(.small) }
+                        }
+                        .animation(.smooth(duration: 0.18), value: isInitialTrackLoading)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(!hasPlayableItem || isInitialTrackLoading)
 
                 // Inline collapsed mode keeps only artwork + title/artist + Play/Pause.
                 if !isInline {
                     Button {
-                        controlHapticTrigger += 1
+                        nextTrigger += 1
                         audioEngine.next()
                     } label: {
                         Image(systemName: "forward.fill")
+                            .symbolEffect(.bounce, value: nextTrigger)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(snapshot.queue.isEmpty ? Color.secondary : Color.primary)
                             .frame(width: 30, height: 30)
@@ -128,7 +129,8 @@ struct MiniPlayerBarView: View {
                     .disabled(snapshot.queue.isEmpty)
                 }
             }
-            .sensoryFeedback(.impact(weight: .light), trigger: controlHapticTrigger)
+            .sensoryFeedback(.impact(weight: .light), trigger: playTrigger)
+            .sensoryFeedback(.impact(weight: .light), trigger: nextTrigger)
         }
         .padding(.horizontal, isInline ? 10 : 14)
         .padding(.vertical, isInline ? 5 : 8)

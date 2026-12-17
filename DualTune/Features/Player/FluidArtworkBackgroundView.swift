@@ -27,7 +27,44 @@ struct FluidArtworkBackgroundView: View, Equatable {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: isBackgroundSuspended)) { context in
+        ZStack {
+            (palette.first ?? Self.defaultPalette[0])
+            ArtworkMesh(palette: palette, isBackgroundSuspended: isBackgroundSuspended)
+                .compositingGroup()
+                .id(palette)
+                .transition(.opacity)
+        }
+        .ignoresSafeArea(.all)
+        .task(id: artworkURL) {
+            await loadPalette(for: artworkURL)
+        }
+    }
+
+    private func loadPalette(for url: URL?) async {
+        let next: [Color]
+        if let url {
+            if let cached = ArtworkPaletteCache.shared.colors(for: url) {
+                next = cached
+            } else {
+                next = await ArtworkPaletteCache.shared.extractPalette(from: url) ?? Self.defaultPalette
+            }
+        } else {
+            next = Self.defaultPalette
+        }
+        guard !Task.isCancelled, next != palette else { return }
+        withAnimation(.easeInOut(duration: 0.58)) {
+            palette = next
+        }
+    }
+}
+
+// Each side of a crossfade retains its own colors as the timeline advances.
+private struct ArtworkMesh: View {
+    let palette: [Color]
+    let isBackgroundSuspended: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isBackgroundSuspended)) { context in
             let t = isBackgroundSuspended ? 0.0 : context.date.timeIntervalSinceReferenceDate * 0.22
             let spots = makeColorSpots(phase: t)
 
@@ -74,17 +111,11 @@ struct FluidArtworkBackgroundView: View, Equatable {
                 )
             }
             .ignoresSafeArea(.all)
-            .drawingGroup()
-            .ignoresSafeArea(.all)
-        }
-        .ignoresSafeArea(.all)
-        .task(id: artworkURL) {
-            await loadPalette(for: artworkURL)
         }
     }
 
     private func colorAt(_ index: Int) -> Color {
-        guard !palette.isEmpty else { return Self.defaultPalette[0] }
+        guard !palette.isEmpty else { return .black }
         return palette[index % palette.count]
     }
 
@@ -96,28 +127,6 @@ struct FluidArtworkBackgroundView: View, Equatable {
             ColorSpot(position: UnitPoint(x: cx, y: cy), color: colorAt(0)),
             ColorSpot(position: UnitPoint(x: 1.0 - cx, y: 1.0 - cy), color: cAlt)
         ]
-    }
-
-    private func loadPalette(for url: URL?) async {
-        guard let url else {
-            withAnimation(.easeInOut(duration: 0.65)) {
-                palette = Self.defaultPalette
-            }
-            return
-        }
-
-        if let cached = ArtworkPaletteCache.shared.colors(for: url) {
-            withAnimation(.easeInOut(duration: 0.65)) {
-                palette = cached
-            }
-            return
-        }
-
-        let extracted = await ArtworkPaletteCache.shared.extractPalette(from: url)
-        guard !Task.isCancelled else { return }
-        withAnimation(.easeInOut(duration: 0.65)) {
-            palette = extracted ?? Self.defaultPalette
-        }
     }
 }
 

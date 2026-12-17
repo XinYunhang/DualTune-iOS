@@ -59,7 +59,7 @@ struct AppleMusicLyricsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sensoryFeedback(.impact(weight: .medium), trigger: seekHapticTrigger)
+        .sensoryFeedback(.impact(weight: .light), trigger: seekHapticTrigger)
         .onAppear {
             lyricsSync.setViewActive(true)
         }
@@ -177,7 +177,7 @@ struct AppleMusicLyricsView: View {
             }
         }()
 
-        let scale: CGFloat = isActive ? 1.0 : max(0.93, 0.965 - CGFloat(distance) * 0.008)
+        let scale: CGFloat = isActive || reduceMotion ? 1.0 : max(0.93, 0.965 - CGFloat(distance) * 0.008)
 
         Button {
             seekHapticTrigger += 1
@@ -213,11 +213,12 @@ struct AppleMusicLyricsView: View {
                     } else {
                         Text(line.text)
                             .font(.system(size: 29, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(textOpacity))
+                            .foregroundStyle(.white)
                             .multilineTextAlignment(.leading)
                     }
                 }
                 .transaction { $0.animation = nil }
+                .opacity(textOpacity)
 
                 if coordinator.showLyricTranslation,
                    let translation = line.translation,
@@ -231,7 +232,8 @@ struct AppleMusicLyricsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .scaleEffect(scale, anchor: .leading)
             .blur(radius: blurAmount)
-            .animation(.smooth(duration: 0.40), value: isActive)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.36), value: distance)
+            .animation(.smooth(duration: 0.30), value: isActive)
             .animation(.smooth(duration: 0.30), value: isUserScrolling)
             .contentShape(Rectangle())
         }

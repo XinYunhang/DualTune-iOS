@@ -18,21 +18,20 @@ struct FlatCapsuleSlider: View {
     var body: some View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, 1)
-            let barHeight: CGFloat = isDragging ? 14 : 7
             let fillWidth = max(0, min(width, width * clampedProgress))
 
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
                     .fill(Color.white.opacity(isDragging ? 0.28 : 0.20))
-                    .frame(height: barHeight)
 
                 Capsule(style: .continuous)
                     .fill(Color.white.opacity(isDragging ? 0.96 : 0.85))
-                    .frame(width: fillWidth, height: barHeight)
+                    .frame(width: fillWidth)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            .clipShape(Capsule(style: .continuous))
-            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isDragging)
+            .animation(.spring(duration: 0.26, bounce: 0.06)) { content in
+                content.frame(height: isDragging ? 14 : 7)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -61,6 +60,6 @@ struct FlatCapsuleSlider: View {
             )
         }
         .frame(height: 28)
-        .sensoryFeedback(.impact(weight: .light), trigger: isDragging)
+        .sensoryFeedback(.impact(weight: .light), trigger: isDragging) { _, pressed in pressed }
     }
 }

@@ -29,7 +29,9 @@ struct RootTabView: View {
             MiniPlayerBarView(audioEngine: coordinator.audioEngine) {
                 coordinator.isPresentingPlayerSheet = true
             }
-            .matchedTransitionSource(id: "playerTransition", in: playerNamespace)
+            .matchedTransitionSource(id: "playerTransition", in: playerNamespace) { source in
+                source.clipShape(.rect(cornerRadius: 28, style: .continuous))
+            }
         }
         .fullScreenCover(isPresented: $coordinator.isPresentingPlayerSheet) {
             FullScreenPlayerView(
@@ -37,6 +39,7 @@ struct RootTabView: View {
                 audioEngine: coordinator.audioEngine,
                 sleepTimer: coordinator.sleepTimer
             )
+            .presentationBackground(.clear)
             .navigationTransition(.zoom(sourceID: "playerTransition", in: playerNamespace))
         }
         .sheet(isPresented: $coordinator.isPresentingProfileSheet) {

@@ -252,6 +252,54 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         }
     }
 
+    /// Inserts a track immediately after the currently playing track without interrupting playback.
+    /// If nothing is playing yet, starts playing the track immediately.
+    public func insertNext(_ track: Track) {
+        guard let currentTrack = snapshot.currentTrack,
+              let currentIndex = snapshot.currentIndex else {
+            play(track: track)
+            return
+        }
+
+        if currentTrack.id == track.id {
+            return
+        }
+
+        var updatedQueue = snapshot.queue
+        var adjustedCurrentIndex = currentIndex
+
+        if let existingIndex = updatedQueue.firstIndex(where: { $0.id == track.id }) {
+            updatedQueue.remove(at: existingIndex)
+            if existingIndex < adjustedCurrentIndex {
+                adjustedCurrentIndex -= 1
+            }
+        }
+
+        let insertIndex = min(adjustedCurrentIndex + 1, updatedQueue.count)
+        updatedQueue.insert(track, at: insertIndex)
+
+        updateSnapshot { state in
+            state = PlaybackSnapshot(
+                status: state.status,
+                currentTrack: state.currentTrack,
+                currentStream: state.currentStream,
+                queue: updatedQueue,
+                currentIndex: adjustedCurrentIndex,
+                currentTime: state.currentTime,
+                duration: state.duration,
+                bufferedTime: state.bufferedTime,
+                volume: state.volume,
+                queueMode: state.queueMode
+            )
+        }
+
+        logger.info(
+            category: .audio,
+            "Inserted track as play next",
+            metadata: ["trackId": track.id, "insertIndex": "\(insertIndex)", "queueCount": "\(updatedQueue.count)"]
+        )
+    }
+
     public func removeFromQueue(at index: Int) {
         var updatedQueue = snapshot.queue
         guard updatedQueue.indices.contains(index) else { return }
@@ -532,9 +580,40 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         )
     }
 
+    /// Re-resolves the active track's stream URL (e.g. after switching preferred audio quality)
+    /// while preserving playback position and play/pause state.
+    public func reloadCurrentTrackPreservingPosition() {
+        guard let currentTrack = snapshot.currentTrack else { return }
+        let currentIndex = snapshot.currentIndex ?? 0
+        let resumeTime = max(0, snapshot.currentTime)
+        let wasPlaying = snapshot.isPlaying
+
+        logger.info(
+            category: .audio,
+            "Reloading current track for quality switch",
+            metadata: [
+                "trackId": currentTrack.id,
+                "resumeSec": String(format: "%.1f", resumeTime),
+                "wasPlaying": wasPlaying ? "true" : "false"
+            ]
+        )
+
+        startPlayback(
+            for: currentTrack,
+            atIndex: currentIndex,
+            resumeTime: resumeTime,
+            autoPlay: wasPlaying
+        )
+    }
+
     // MARK: - Playback Pipeline & Asset Header Injection
 
-    private func startPlayback(for track: Track, atIndex index: Int) {
+    private func startPlayback(
+        for track: Track,
+        atIndex index: Int,
+        resumeTime: TimeInterval = 0,
+        autoPlay: Bool = true
+    ) {
         resourceBox.replaceResolveTask(nil)
         playbackGeneration &+= 1
         let expectedGeneration = playbackGeneration
@@ -549,7 +628,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 currentStream: nil,
                 queue: state.queue,
                 currentIndex: index,
-                currentTime: 0,
+                currentTime: resumeTime,
                 duration: track.duration,
                 bufferedTime: 0,
                 volume: player.volume,
@@ -585,7 +664,13 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                         stream: stream,
                         durationMs: elapsedMs
                     )
-                    self.beginAssetPlayback(track: track, stream: stream, expectedGeneration: expectedGeneration)
+                    self.beginAssetPlayback(
+                        track: track,
+                        stream: stream,
+                        expectedGeneration: expectedGeneration,
+                        resumeTime: resumeTime,
+                        autoPlay: autoPlay
+                    )
                 }
             } catch is CancellationError {
                 return
@@ -611,7 +696,9 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private func beginAssetPlayback(
         track: Track,
         stream: PlayableStream,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        resumeTime: TimeInterval = 0,
+        autoPlay: Bool = true
     ) {
         guard playbackGeneration == expectedGeneration else { return }
 
@@ -627,12 +714,12 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
         updateSnapshot { state in
             state = PlaybackSnapshot(
-                status: .loading(track),
+                status: autoPlay ? .loading(track) : .paused(track),
                 currentTrack: track,
                 currentStream: stream,
                 queue: state.queue,
                 currentIndex: state.currentIndex,
-                currentTime: 0,
+                currentTime: resumeTime,
                 duration: track.duration,
                 bufferedTime: 0,
                 volume: player.volume,
@@ -640,7 +727,16 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             )
         }
 
-        player.play()
+        if resumeTime > 1.0 {
+            let targetCMTime = CMTime(seconds: resumeTime, preferredTimescale: 600)
+            player.seek(to: targetCMTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+
+        if autoPlay {
+            player.play()
+        } else {
+            player.pause()
+        }
         nowPlayingController.update(with: snapshot, force: true)
     }
 

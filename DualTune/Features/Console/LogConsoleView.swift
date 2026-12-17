@@ -24,6 +24,8 @@ struct LogFileTransfer: Transferable, Sendable {
 struct LogConsoleView: View {
     @ObservedObject var logger: AppLogger
 
+    var embedsInNavigationStack: Bool = false
+
     @State private var selectedCategory: LogCategory? = nil
     @State private var selectedLevel: LogLevel? = nil
     @State private var keyword: String = ""
@@ -40,41 +42,49 @@ struct LogConsoleView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                filterBar
-                Divider()
-                logStreamBody
+        if embedsInNavigationStack {
+            NavigationStack {
+                consoleContent
             }
-            .navigationTitle("日志控制台（\(filteredEntries.count)）")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        copyAllFilteredLogs()
-                    } label: {
-                        Label(
-                            copiedFeedback ? "已复制" : "复制",
-                            systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
-                        )
-                    }
+        } else {
+            consoleContent
+        }
+    }
 
-                    ShareLink(
-                        item: LogFileTransfer(
-                            category: selectedCategory,
-                            exactLevel: selectedLevel,
-                            keyword: keyword
-                        ),
-                        preview: SharePreview("DualTune 日志 (.log)")
-                    ) {
-                        Label("导出", systemImage: "square.and.arrow.up")
-                    }
+    private var consoleContent: some View {
+        VStack(spacing: 0) {
+            filterBar
+            Divider()
+            logStreamBody
+        }
+        .navigationTitle("日志控制台（\(filteredEntries.count)）")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    copyAllFilteredLogs()
+                } label: {
+                    Label(
+                        copiedFeedback ? "已复制" : "复制",
+                        systemImage: copiedFeedback ? "checkmark" : "doc.on.doc"
+                    )
+                }
 
-                    Button(role: .destructive) {
-                        logger.clearLogs()
-                    } label: {
-                        Label("清空", systemImage: "trash")
-                    }
+                ShareLink(
+                    item: LogFileTransfer(
+                        category: selectedCategory,
+                        exactLevel: selectedLevel,
+                        keyword: keyword
+                    ),
+                    preview: SharePreview("DualTune 日志 (.log)")
+                ) {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+
+                Button(role: .destructive) {
+                    logger.clearLogs()
+                } label: {
+                    Label("清空", systemImage: "trash")
                 }
             }
         }

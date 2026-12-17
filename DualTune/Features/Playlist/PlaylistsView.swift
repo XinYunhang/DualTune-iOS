@@ -1,46 +1,62 @@
 import SwiftUI
 
-/// Tab: Dual-platform user playlists browser with source filtering and pull-to-refresh.
+/// Tab 3 ("资料库"): 2-column rounded cover playlist grid with reserved shelf view slot and clean filter.
 struct PlaylistsView: View {
     @Bindable var coordinator: AppCoordinator
-    @ObservedObject var audioEngine: StreamAudioEngine
-    @ObservedObject var sleepTimer: SleepTimerManager
 
     @State private var hasLoadedOnce = false
 
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                filterBar
-                Divider()
-                contentBody
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    filterBar
+                    errorBanners
+                    contentGrid
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
-            .navigationTitle("歌单")
-            .navigationBarTitleDisplayMode(.inline)
+            .refreshable {
+                await coordinator.refreshPlaylists()
+            }
+            .navigationTitle("资料库")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task {
-                            await coordinator.refreshPlaylists()
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    // Reserved view-mode toggle slot for the upcoming Rewind record shelf.
+                    Menu {
+                        Button {
+                            // Grid mode is active in Phase 1.5
+                        } label: {
+                            Label("封面网格", systemImage: "checkmark")
+                        }
+
+                        Button {
+                            coordinator.showToast("唱片侧脊架视图将在下阶段上线")
+                        } label: {
+                            Label("唱片架视图（即将上线）", systemImage: "books.vertical")
                         }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: "square.grid.2x2")
+                            .font(.subheadline.weight(.medium))
                     }
-                    .disabled(coordinator.isLoadingPlaylists)
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                MiniPlayerBarView(
-                    audioEngine: audioEngine,
-                    sleepTimer: sleepTimer
-                ) {
-                    coordinator.isPresentingPlayerSheet = true
+                    .accessibilityLabel("切换视图模式")
+
+                    AvatarButtonView(coordinator: coordinator)
                 }
             }
             .task {
                 guard !hasLoadedOnce else { return }
                 hasLoadedOnce = true
-                await coordinator.refreshPlaylists()
+                if coordinator.playlists.isEmpty {
+                    await coordinator.refreshPlaylists()
+                }
             }
             .onChange(of: coordinator.playlistFilter) { _, _ in
                 Task {
@@ -57,161 +73,134 @@ struct PlaylistsView: View {
             }
         }
         .pickerStyle(.segmented)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
     }
 
     @ViewBuilder
-    private var contentBody: some View {
+    private var errorBanners: some View {
+        if !coordinator.playlistErrors.isEmpty {
+            VStack(spacing: 8) {
+                ForEach(MusicPlatform.allCases) { platform in
+                    if let error = coordinator.playlistErrors[platform] {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(Color.orange)
+                                .font(.caption)
+                                .padding(.top, 2)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(platform.displayName)歌单获取异常（\(error.shortCode)）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                Text(error.localizedDescription)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                coordinator.dismissPlaylistError(for: platform)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(12)
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var contentGrid: some View {
         if coordinator.isLoadingPlaylists && coordinator.playlists.isEmpty {
             VStack(spacing: 12) {
                 ProgressView()
-                Text("正在拉取双平台歌单...")
+                Text("正在加载歌单...")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if coordinator.playlists.isEmpty && coordinator.playlistErrors.isEmpty {
-            ContentUnavailableView(
-                "暂无歌单",
-                systemImage: "music.note.list",
-                description: Text("请先在「账号」页登录网易云音乐或 QQ 音乐，再下拉刷新获取歌单。")
-            )
-            .refreshable {
-                await coordinator.refreshPlaylists()
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 64)
+        } else if coordinator.playlists.isEmpty {
+            VStack(spacing: 14) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 38))
+                    .foregroundStyle(Color.secondary)
+                Text("暂无歌单")
+                    .font(.headline)
+                    .foregroundStyle(Color.primary)
+                Text("请先点右上角头像登录网易云音乐或 QQ 音乐，或下拉刷新。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .multilineTextAlignment(.center)
+                Button("前往登录") {
+                    coordinator.isPresentingProfileSheet = true
+                }
+                .buttonStyle(.borderedProminent)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 56)
         } else {
-            List {
-                if !coordinator.playlistErrors.isEmpty {
-                    Section {
-                        ForEach(MusicPlatform.allCases) { platform in
-                            if let error = coordinator.playlistErrors[platform] {
-                                platformErrorBanner(platform: platform, error: error)
-                            }
-                        }
+            LazyVGrid(columns: gridColumns, spacing: 18) {
+                ForEach(coordinator.playlists) { playlist in
+                    NavigationLink {
+                        PlaylistDetailView(
+                            playlist: playlist,
+                            coordinator: coordinator,
+                            audioEngine: coordinator.audioEngine
+                        )
+                    } label: {
+                        playlistGridCard(playlist)
                     }
+                    .buttonStyle(.plain)
                 }
-
-                Section {
-                    ForEach(coordinator.playlists) { playlist in
-                        NavigationLink {
-                            PlaylistDetailView(
-                                playlist: playlist,
-                                coordinator: coordinator,
-                                audioEngine: audioEngine,
-                                sleepTimer: sleepTimer
-                            )
-                        } label: {
-                            playlistRow(playlist)
-                        }
-                    }
-                } header: {
-                    Text("我的歌单（\(coordinator.playlists.count)）")
-                }
-            }
-            .listStyle(.plain)
-            .refreshable {
-                await coordinator.refreshPlaylists()
             }
         }
     }
 
-    private func platformErrorBanner(platform: MusicPlatform, error: PlaybackError) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .font(.caption)
-                .padding(.top, 2)
+    private func playlistGridCard(_ playlist: Playlist) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ArtworkThumbnailView(
+                url: playlist.coverURL,
+                cornerRadius: 14,
+                fallbackSymbol: playlist.isLikedPlaylist ? "heart.fill" : "music.note.list",
+                fallbackAccent: playlist.isLikedPlaylist ? Color.pink : Color.secondary
+            )
+            .aspectRatio(1, contentMode: .fit)
+            .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 4)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(platform.shortTag) 歌单获取异常（\(error.shortCode)）")
-                    .font(.caption.weight(.semibold))
-                Text(error.localizedDescription)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button {
-                coordinator.dismissPlaylistError(for: platform)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.vertical, 4)
-        .listRowBackground(Color.orange.opacity(0.08))
-    }
-
-    private func playlistRow(_ playlist: Playlist) -> some View {
-        HStack(spacing: 12) {
-            playlistCover(playlist.coverURL, isLiked: playlist.isLikedPlaylist)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     if playlist.isLikedPlaylist {
                         Image(systemName: "heart.fill")
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                            .font(.caption2)
+                            .foregroundStyle(Color.pink)
                     }
-
                     Text(playlist.title)
-                        .font(.body.weight(playlist.isLikedPlaylist ? .semibold : .regular))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary)
                         .lineLimit(1)
-
-                    Text(playlist.platform.shortTag)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(playlist.platform == .netease ? Color.red.opacity(0.14) : Color.green.opacity(0.14))
-                        .foregroundStyle(playlist.platform == .netease ? Color.red : Color.green)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
 
-                HStack(spacing: 6) {
-                    Text(playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : "点击查看曲目")
-                    if !playlist.creatorName.isEmpty {
-                        Text("·")
-                        Text(playlist.creatorName)
-                            .lineLimit(1)
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Text(subtitleText(playlist))
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
             }
         }
-        .padding(.vertical, 3)
+        .contentShape(Rectangle())
     }
 
-    private func playlistCover(_ url: URL?, isLiked: Bool) -> some View {
-        Group {
-            if let url {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case let .success(image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        placeholderCover(isLiked: isLiked)
-                    }
-                }
-            } else {
-                placeholderCover(isLiked: isLiked)
-            }
+    private func subtitleText(_ playlist: Playlist) -> String {
+        let countText = playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : playlist.platform.displayName
+        if !playlist.creatorName.isEmpty && playlist.trackCount > 0 {
+            return "\(countText) · \(playlist.creatorName)"
         }
-        .frame(width: 48, height: 48)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func placeholderCover(isLiked: Bool) -> some View {
-        ZStack {
-            Color(.secondarySystemBackground)
-            Image(systemName: isLiked ? "heart.fill" : "music.note.list")
-                .foregroundStyle(isLiked ? Color.red : Color.secondary)
-        }
+        return countText
     }
 }

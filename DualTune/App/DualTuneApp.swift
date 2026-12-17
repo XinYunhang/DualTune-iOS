@@ -7,6 +7,7 @@ struct DualTuneApp: App {
     var body: some Scene {
         WindowGroup {
             RootTabView(coordinator: coordinator)
+                .preferredColorScheme(coordinator.appearanceMode.colorScheme)
                 .task {
                     await coordinator.bootstrap()
                 }

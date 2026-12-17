@@ -1,121 +1,116 @@
 import SwiftUI
 
-/// Persistent compact playback bar displayed above the tab bar across primary tabs.
+/// Dual-state Liquid Glass mini player bar hosted inside `TabView.tabViewBottomAccessory`.
+/// Automatically adapts between `.expanded` (above tab capsule) and `.inline` (merged on scroll-down).
 struct MiniPlayerBarView: View {
     @ObservedObject var audioEngine: StreamAudioEngine
-    @ObservedObject var sleepTimer: SleepTimerManager
     let onTap: () -> Void
+
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    @State private var controlHapticTrigger: Int = 0
+    @State private var openHapticTrigger: Int = 0
 
     private var snapshot: PlaybackSnapshot {
         audioEngine.snapshot
+    }
+
+    private var isInline: Bool {
+        placement == .inline
     }
 
     private var isTrialStream: Bool {
         snapshot.currentStream?.isTrial == true || snapshot.currentTrack?.isTrial == true
     }
 
-    private var activeQuality: AudioQuality? {
-        snapshot.currentStream?.quality ?? snapshot.currentTrack?.availableQuality
+    private var hasPlayableItem: Bool {
+        snapshot.currentTrack != nil || !snapshot.queue.isEmpty
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            Button(action: onTap) {
-                HStack(spacing: 10) {
-                    Image(systemName: snapshot.isPlaying ? "waveform" : "music.note")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(snapshot.currentTrack == nil ? Color.secondary : Color.accentColor)
-                        .frame(width: 24)
+        HStack(spacing: isInline ? 8 : 12) {
+            Button {
+                openHapticTrigger += 1
+                onTap()
+            } label: {
+                HStack(spacing: isInline ? 8 : 10) {
+                    ArtworkThumbnailView(
+                        url: snapshot.currentTrack?.coverURL,
+                        cornerRadius: isInline ? 6 : 8,
+                        fallbackSymbol: snapshot.isPlaying ? "waveform" : "music.note",
+                        fallbackAccent: snapshot.currentTrack == nil ? Color.secondary : Color.accentColor
+                    )
+                    .frame(width: isInline ? 30 : 38, height: isInline ? 30 : 38)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: isInline ? 1 : 2) {
+                        HStack(spacing: 5) {
                             Text(snapshot.currentTrack?.title ?? "未在播放")
-                                .font(.subheadline.weight(.medium))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.primary)
                                 .lineLimit(1)
-
-                            if let track = snapshot.currentTrack {
-                                Text(track.platform.shortTag)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(platformColor(track.platform).opacity(0.15))
-                                    .foregroundStyle(platformColor(track.platform))
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                            }
-
-                            if let quality = activeQuality, snapshot.currentTrack != nil {
-                                Text(quality.displayLabel)
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.secondary.opacity(0.14))
-                                    .foregroundStyle(.secondary)
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                            }
 
                             if isTrialStream {
                                 Text("试听")
-                                    .font(.caption2.weight(.bold))
+                                    .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
-                                    .background(Color.orange.opacity(0.2))
-                                    .foregroundStyle(.orange)
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .background(Color.orange.opacity(0.20))
+                                    .foregroundStyle(Color.orange)
+                                    .clipShape(Capsule())
                             }
                         }
 
-                        HStack(spacing: 6) {
-                            Text(subtitleText)
-                                .font(.caption)
-                                .foregroundStyle(subtitleColor)
-                                .lineLimit(1)
-
-                            if sleepTimer.isActive {
-                                Text("· \(sleepTimer.formattedRemaining ?? sleepTimer.activeOption.displayTitle)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.indigo)
-                                    .lineLimit(1)
-                            }
-                        }
+                        Text(subtitleText)
+                            .font(.caption)
+                            .foregroundStyle(subtitleColor)
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .sensoryFeedback(.impact(weight: .light), trigger: openHapticTrigger)
 
-            HStack(spacing: 14) {
+            HStack(spacing: isInline ? 6 : 12) {
                 if snapshot.status.isBusyLoading {
                     ProgressView()
                         .controlSize(.small)
+                        .frame(width: 30, height: 30)
                 } else {
                     Button {
+                        controlHapticTrigger += 1
                         audioEngine.togglePlayPause()
                     } label: {
                         Image(systemName: snapshot.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .frame(width: 28, height: 28)
+                            .font(.system(size: isInline ? 16 : 18, weight: .semibold))
+                            .foregroundStyle(hasPlayableItem ? Color.primary : Color.secondary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
                     }
-                    .disabled(snapshot.currentTrack == nil && snapshot.queue.isEmpty)
+                    .buttonStyle(.plain)
+                    .disabled(!hasPlayableItem)
                 }
 
-                Button {
-                    audioEngine.next()
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.body)
-                        .frame(width: 28, height: 28)
+                // Inline collapsed mode keeps only artwork + title/artist + Play/Pause.
+                if !isInline {
+                    Button {
+                        controlHapticTrigger += 1
+                        audioEngine.next()
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(snapshot.queue.isEmpty ? Color.secondary : Color.primary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(snapshot.queue.isEmpty)
                 }
-                .disabled(snapshot.queue.isEmpty)
             }
-            .buttonStyle(.plain)
+            .sensoryFeedback(.impact(weight: .light), trigger: controlHapticTrigger)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial)
-        .overlay(alignment: .top) {
-            Divider()
-        }
+        .padding(.horizontal, isInline ? 10 : 14)
+        .padding(.vertical, isInline ? 5 : 8)
     }
 
     private var subtitleText: String {
@@ -127,7 +122,7 @@ struct MiniPlayerBarView: View {
         case .loading, .buffering:
             return "正在缓冲音频流..."
         default:
-            return snapshot.currentTrack?.artistDisplay ?? "点击歌曲或「播放测试流」开始"
+            return snapshot.currentTrack?.artistDisplay ?? "选择歌曲开始播放"
         }
     }
 
@@ -136,14 +131,5 @@ struct MiniPlayerBarView: View {
             return .red
         }
         return .secondary
-    }
-
-    private func platformColor(_ platform: MusicPlatform) -> Color {
-        switch platform {
-        case .netease:
-            return .red
-        case .qq:
-            return .green
-        }
     }
 }

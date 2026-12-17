@@ -1,76 +1,60 @@
 import SwiftUI
 
-private enum RootTab: Hashable {
-    case search
-    case playlists
-    case queue
-    case account
-    case logs
-}
-
-/// Root 5-tab shell hosting Search, Playlists, Queue, Account Management, and Log Console.
+/// Root 4-tab Apple Music-inspired shell with unified native iOS 26 Liquid Glass tab bar
+/// and adaptive bottom playback accessory (`expanded` at rest, `inline` on scroll-down).
 struct RootTabView: View {
     @Bindable var coordinator: AppCoordinator
-    @State private var selectedTab: RootTab = .search
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $coordinator.selectedRootTab) {
+            Tab("主页", systemImage: "house", value: RootTab.home) {
+                HomeView(coordinator: coordinator)
+            }
+
+            Tab("探索", systemImage: "safari", value: RootTab.explore) {
+                ExplorePlaceholderView(coordinator: coordinator)
+            }
+
+            Tab("资料库", systemImage: "rectangle.stack", value: RootTab.library) {
+                PlaylistsView(coordinator: coordinator)
+            }
+
             Tab("搜索", systemImage: "magnifyingglass", value: RootTab.search) {
                 SearchPlaybackView(
                     coordinator: coordinator,
-                    audioEngine: coordinator.audioEngine,
-                    sleepTimer: coordinator.sleepTimer
+                    audioEngine: coordinator.audioEngine
                 )
-            }
-
-            Tab("歌单", systemImage: "music.note.list", value: RootTab.playlists) {
-                PlaylistsView(
-                    coordinator: coordinator,
-                    audioEngine: coordinator.audioEngine,
-                    sleepTimer: coordinator.sleepTimer
-                )
-            }
-
-            Tab("队列", systemImage: "list.bullet", value: RootTab.queue) {
-                PlayQueueView(
-                    coordinator: coordinator,
-                    audioEngine: coordinator.audioEngine,
-                    sleepTimer: coordinator.sleepTimer
-                )
-            }
-
-            Tab("账号", systemImage: "person.crop.circle", value: RootTab.account) {
-                AccountManagementView(
-                    coordinator: coordinator,
-                    audioEngine: coordinator.audioEngine,
-                    sleepTimer: coordinator.sleepTimer
-                )
-            }
-
-            Tab("日志", systemImage: "terminal", value: RootTab.logs) {
-                LogConsoleView(logger: coordinator.logger)
             }
         }
-        .sheet(isPresented: $coordinator.isPresentingPlayerSheet) {
-            MiniPlayerSheetView(
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory {
+            MiniPlayerBarView(audioEngine: coordinator.audioEngine) {
+                coordinator.isPresentingPlayerSheet = true
+            }
+        }
+        .fullScreenCover(isPresented: $coordinator.isPresentingPlayerSheet) {
+            FullScreenPlayerView(
                 coordinator: coordinator,
                 audioEngine: coordinator.audioEngine,
                 sleepTimer: coordinator.sleepTimer
             )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $coordinator.isPresentingProfileSheet) {
+            ProfileSheetView(
+                coordinator: coordinator,
+                sleepTimer: coordinator.sleepTimer
+            )
         }
         .overlay(alignment: .top) {
             if let toast = coordinator.transientToast {
                 Text(toast)
                     .font(.caption.weight(.medium))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.thinMaterial)
-                    .clipShape(Capsule())
-                    .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
-                    .padding(.top, 54)
-                    .transition(.opacity)
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .glassEffect(.regular, in: Capsule())
+                    .padding(.top, 56)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
     }

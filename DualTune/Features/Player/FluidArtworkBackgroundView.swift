@@ -1,0 +1,199 @@
+import SwiftUI
+import UIKit
+
+/// Pure SwiftUI `MeshGradient` ambient backdrop inspired by `aviwad/LyricFever` (`ColorSpot` drift)
+/// and `1orgar/amr-client-ios` (`AmbientBackdropView` Reduce Motion handling).
+struct FluidArtworkBackgroundView: View {
+    let artworkURL: URL?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var palette: [Color] = Self.defaultPalette
+
+    private static let defaultPalette: [Color] = [
+        Color(red: 0.14, green: 0.10, blue: 0.24),
+        Color(red: 0.24, green: 0.12, blue: 0.30),
+        Color(red: 0.08, green: 0.12, blue: 0.22),
+        Color(red: 0.18, green: 0.16, blue: 0.36),
+        Color(red: 0.10, green: 0.09, blue: 0.18)
+    ]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate * 0.22
+            let spots = makeColorSpots(phase: t)
+
+            ZStack {
+                Color.black
+
+                MeshGradient(
+                    width: 3,
+                    height: 3,
+                    points: [
+                        SIMD2<Float>(0.0, 0.0),
+                        SIMD2<Float>(0.5, 0.0),
+                        SIMD2<Float>(1.0, 0.0),
+                        SIMD2<Float>(0.0, 0.5),
+                        SIMD2<Float>(Float(spots[0].position.x), Float(spots[0].position.y)),
+                        SIMD2<Float>(1.0, 0.5),
+                        SIMD2<Float>(0.0, 1.0),
+                        SIMD2<Float>(0.5, 1.0),
+                        SIMD2<Float>(1.0, 1.0)
+                    ],
+                    colors: [
+                        colorAt(0).opacity(0.95),
+                        colorAt(1).opacity(0.90),
+                        colorAt(2).opacity(0.92),
+                        colorAt(3).opacity(0.88),
+                        spots[1].color.opacity(0.95),
+                        colorAt(0).opacity(0.85),
+                        colorAt(4).opacity(0.96),
+                        colorAt(2).opacity(0.90),
+                        colorAt(3).opacity(0.94)
+                    ],
+                    smoothsColors: true
+                )
+
+                // Dark vignette scrim keeps white controls and lyrics legible across bright covers.
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.28),
+                        Color.black.opacity(0.18),
+                        Color.black.opacity(0.46)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
+        .task(id: artworkURL) {
+            await loadPalette(for: artworkURL)
+        }
+    }
+
+    private func colorAt(_ index: Int) -> Color {
+        guard !palette.isEmpty else { return Self.defaultPalette[0] }
+        return palette[index % palette.count]
+    }
+
+    private func makeColorSpots(phase: Double) -> [ColorSpot] {
+        let cx = 0.5 + 0.16 * sin(phase) * cos(phase * 0.63)
+        let cy = 0.5 + 0.16 * cos(phase * 0.79)
+        let cAlt = colorAt(1)
+        return [
+            ColorSpot(position: UnitPoint(x: cx, y: cy), color: colorAt(0)),
+            ColorSpot(position: UnitPoint(x: 1.0 - cx, y: 1.0 - cy), color: cAlt)
+        ]
+    }
+
+    private func loadPalette(for url: URL?) async {
+        guard let url else {
+            withAnimation(.easeInOut(duration: 0.65)) {
+                palette = Self.defaultPalette
+            }
+            return
+        }
+
+        if let cached = ArtworkPaletteCache.shared.colors(for: url) {
+            withAnimation(.easeInOut(duration: 0.65)) {
+                palette = cached
+            }
+            return
+        }
+
+        let extracted = await ArtworkPaletteCache.shared.extractPalette(from: url)
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeInOut(duration: 0.65)) {
+            palette = extracted ?? Self.defaultPalette
+        }
+    }
+}
+
+/// Lightweight in-memory palette extractor sampling artwork pixels via `CGContext`.
+@MainActor
+private final class ArtworkPaletteCache {
+    static let shared = ArtworkPaletteCache()
+    private var cache: [URL: [Color]] = [:]
+
+    func colors(for url: URL) -> [Color]? {
+        cache[url]
+    }
+
+    func extractPalette(from url: URL) async -> [Color]? {
+        if let existing = cache[url] {
+            return existing
+        }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return nil
+            }
+            let extracted = await Task.detached(priority: .utility) {
+                Self.sampleColors(from: data)
+            }.value
+            if let extracted {
+                if cache.count > 64, let firstKey = cache.keys.first {
+                    cache.removeValue(forKey: firstKey)
+                }
+                cache[url] = extracted
+            }
+            return extracted
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func sampleColors(from data: Data) -> [Color]? {
+        guard let image = UIImage(data: data), let cgImage = image.cgImage else {
+            return nil
+        }
+
+        let sampleSize = 12
+        let bytesPerPixel = 4
+        let bytesPerRow = bytesPerPixel * sampleSize
+        var rawBytes = [UInt8](repeating: 0, count: sampleSize * sampleSize * bytesPerPixel)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: &rawBytes,
+                  width: sampleSize,
+                  height: sampleSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+
+        // Sample 5 spatially distributed points across the downscaled artwork.
+        let coordinates = [(2, 2), (9, 2), (6, 6), (2, 9), (9, 9)]
+        var results: [Color] = []
+        results.reserveCapacity(coordinates.count)
+
+        for (x, y) in coordinates {
+            let offset = (y * sampleSize + x) * bytesPerPixel
+            let r = Double(rawBytes[offset]) / 255.0
+            let g = Double(rawBytes[offset + 1]) / 255.0
+            let b = Double(rawBytes[offset + 2]) / 255.0
+
+            let uiColor = UIColor(red: r, green: g, blue: b, alpha: 1.0)
+            var h: CGFloat = 0
+            var s: CGFloat = 0
+            var br: CGFloat = 0
+            var a: CGFloat = 0
+            uiColor.getHue(&h, saturation: &s, brightness: &br, alpha: &a)
+
+            // Boost color richness slightly and cap brightness to preserve white foreground contrast.
+            let tunedSat = min(max(s * 1.25, 0.28), 0.85)
+            let tunedBright = min(max(br * 0.72, 0.16), 0.56)
+            results.append(Color(hue: Double(h), saturation: Double(tunedSat), brightness: Double(tunedBright)))
+        }
+
+        return results.isEmpty ? nil : results
+    }
+}

@@ -1,112 +1,57 @@
 import SwiftUI
 
-/// Tab 1: Unified dual-source search & immediate playback view.
+/// Tab 4 ("搜索"): Unified dual-source search with segmented filter, local history pills,
+/// and 48x48 rounded-artwork song rows.
 struct SearchPlaybackView: View {
     @Bindable var coordinator: AppCoordinator
     @ObservedObject var audioEngine: StreamAudioEngine
-    @ObservedObject var sleepTimer: SleepTimerManager
-
-    @FocusState private var searchFieldFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                searchHeaderBar
-                Divider()
+                Picker("音源", selection: $coordinator.searchFilter) {
+                    ForEach(SearchSourceFilter.allCases) { filter in
+                        Text(filter.displayName).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
+
                 contentBody
             }
-            .navigationTitle("搜索与播放")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("播放测试流") {
-                        coordinator.playPublicTestStreams()
-                    }
-                    .font(.caption.weight(.medium))
+            .navigationTitle("搜索")
+            .searchable(text: $coordinator.searchKeyword, prompt: "搜索歌曲、歌手或专辑")
+            .onSubmit(of: .search) {
+                triggerSearch()
+            }
+            .onChange(of: coordinator.searchKeyword) { _, newValue in
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    coordinator.searchResults = []
+                    coordinator.clearSearchErrors()
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                MiniPlayerBarView(
-                    audioEngine: audioEngine,
-                    sleepTimer: sleepTimer
-                ) {
-                    coordinator.isPresentingPlayerSheet = true
-                }
-            }
-        }
-    }
-
-    // MARK: - Search Controls
-
-    private var searchHeaderBar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("搜索歌曲 / 歌手", text: $coordinator.searchKeyword)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-                        .focused($searchFieldFocused)
-                        .onSubmit {
-                            triggerSearch()
-                        }
-
-                    if !coordinator.searchKeyword.isEmpty {
-                        Button {
-                            coordinator.searchKeyword = ""
-                            coordinator.searchResults = []
-                            coordinator.clearSearchErrors()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                Button("搜索") {
-                    searchFieldFocused = false
+            .onChange(of: coordinator.searchFilter) { _, _ in
+                if !coordinator.searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     triggerSearch()
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(coordinator.searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || coordinator.isSearching)
             }
-
-            Picker("音源", selection: $coordinator.searchFilter) {
-                ForEach(SearchSourceFilter.allCases) { filter in
-                    Text(filter.displayName).tag(filter)
-                }
-            }
-            .pickerStyle(.segmented)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
     }
-
-    // MARK: - Results & Non-Blocking Error Banners
 
     @ViewBuilder
     private var contentBody: some View {
         if coordinator.isSearching && coordinator.searchResults.isEmpty {
             VStack(spacing: 12) {
                 ProgressView()
-                Text("正在并发检索音源...")
+                Text("正在检索双平台音源...")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if coordinator.searchResults.isEmpty && coordinator.searchPlatformErrors.isEmpty {
-            ContentUnavailableView(
-                "搜索双源音乐",
-                systemImage: "music.magnifyingglass",
-                description: Text("支持网易云音乐与 QQ 音乐聚合检索；未登录时也可点击右上角「播放测试流」验证播放器与后台保活。")
-            )
+            idleHistoryView
         } else {
             List {
                 if !coordinator.searchPlatformErrors.isEmpty {
@@ -114,6 +59,7 @@ struct SearchPlaybackView: View {
                         ForEach(MusicPlatform.allCases) { platform in
                             if let error = coordinator.searchPlatformErrors[platform] {
                                 platformErrorBanner(platform: platform, error: error)
+                                    .listRowSeparator(.hidden)
                             }
                         }
                     }
@@ -122,6 +68,8 @@ struct SearchPlaybackView: View {
                 Section {
                     ForEach(coordinator.searchResults) { track in
                         trackRow(track)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                     }
                 } header: {
                     HStack {
@@ -138,19 +86,78 @@ struct SearchPlaybackView: View {
         }
     }
 
+    private var idleHistoryView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if !coordinator.searchHistory.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("搜索历史")
+                                .font(.headline)
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Button("清除") {
+                                coordinator.clearSearchHistory()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.secondary)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(coordinator.searchHistory, id: \.self) { term in
+                                    Button {
+                                        coordinator.searchKeyword = term
+                                        triggerSearch()
+                                    } label: {
+                                        Text(term)
+                                            .font(.subheadline)
+                                            .foregroundStyle(Color.primary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .glassEffect(.regular.interactive(), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VStack(spacing: 10) {
+                    Image(systemName: "music.magnifyingglass")
+                        .font(.system(size: 36))
+                        .foregroundStyle(Color.secondary)
+                    Text("搜索双源曲库")
+                        .font(.headline)
+                        .foregroundStyle(Color.primary)
+                    Text("输入歌名、歌手或专辑名，聚合检索网易云音乐与 QQ 音乐")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, coordinator.searchHistory.isEmpty ? 72 : 36)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+        }
+    }
+
     private func platformErrorBanner(platform: MusicPlatform, error: PlaybackError) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.orange)
                 .font(.caption)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(platform.shortTag) 搜索异常（\(error.shortCode)）")
+                Text("\(platform.displayName)搜索异常（\(error.shortCode)）")
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.primary)
                 Text(error.localizedDescription)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
 
             Spacer()
@@ -160,75 +167,78 @@ struct SearchPlaybackView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary)
             }
             .buttonStyle(.plain)
         }
-        .padding(.vertical, 4)
-        .listRowBackground(Color.orange.opacity(0.08))
+        .padding(12)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func trackRow(_ track: Track) -> some View {
         let isCurrent = audioEngine.snapshot.currentTrack?.id == track.id
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             Button {
                 coordinator.playTrackFromSearch(track)
             } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(track.title)
-                            .font(.body.weight(isCurrent ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
-                            .lineLimit(1)
+                HStack(spacing: 12) {
+                    ArtworkThumbnailView(
+                        url: track.coverURL,
+                        cornerRadius: 8,
+                        fallbackSymbol: "music.note"
+                    )
+                    .frame(width: 48, height: 48)
 
-                        Text(track.platform.shortTag)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(track.platform == .netease ? Color.red.opacity(0.14) : Color.green.opacity(0.14))
-                            .foregroundStyle(track.platform == .netease ? .red : .green)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(track.title)
+                                .font(.body.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                .lineLimit(1)
 
-                        if track.requiresVIP {
-                            Text("VIP")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.yellow.opacity(0.22))
-                                .foregroundStyle(.orange)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            if track.isTrial {
+                                Text("试听")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.18))
+                                    .foregroundStyle(Color.orange)
+                                    .clipShape(Capsule())
+                            }
                         }
-                    }
 
-                    HStack(spacing: 6) {
-                        Text(track.artistDisplay)
+                        Text("\(track.artistDisplay) · \(track.platform.shortTag) · \(track.formattedDuration)")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
                             .lineLimit(1)
-                        Text("·")
-                        Text(track.formattedDuration)
-                            .monospacedDigit()
-                        Text("·")
-                        Text(track.availableQuality.displayLabel)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            Button {
-                coordinator.enqueueTrack(track)
+            Menu {
+                Button {
+                    coordinator.playNextTrack(track)
+                } label: {
+                    Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+                }
+
+                Button {
+                    coordinator.enqueueTrack(track)
+                } label: {
+                    Label("加入队列", systemImage: "text.append")
+                }
             } label: {
-                Image(systemName: "plus.circle")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 4)
+                Image(systemName: "ellipsis")
+                    .font(.body)
+                    .foregroundStyle(Color.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("加入队列")
+            .accessibilityLabel("更多操作")
         }
-        .padding(.vertical, 2)
     }
 
     private func triggerSearch() {

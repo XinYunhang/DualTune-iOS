@@ -1,5 +1,87 @@
+import Combine
 import Foundation
 import Observation
+import SwiftUI
+
+/// Primary 4-tab navigation destinations in the unified Liquid Glass bottom bar.
+public enum RootTab: Hashable, Sendable {
+    case home
+    case explore
+    case library
+    case search
+}
+
+/// User-selected app color scheme preference.
+public enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .system:
+            return "跟随系统"
+        case .light:
+            return "浅色"
+        case .dark:
+            return "深色"
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system:
+            return nil
+        case .light:
+            return .light
+        case .dark:
+            return .dark
+        }
+    }
+}
+
+/// Default sleep timer preset configurable from Profile settings.
+public enum DefaultSleepTimerPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case min15
+    case min30
+    case min45
+    case min60
+    case endOfCurrentTrack
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .min15:
+            return "15 分钟"
+        case .min30:
+            return "30 分钟"
+        case .min45:
+            return "45 分钟"
+        case .min60:
+            return "60 分钟"
+        case .endOfCurrentTrack:
+            return "播完当前曲目"
+        }
+    }
+
+    public var sleepTimerOption: SleepTimerOption {
+        switch self {
+        case .min15:
+            return .minutes(15)
+        case .min30:
+            return .minutes(30)
+        case .min45:
+            return .minutes(45)
+        case .min60:
+            return .minutes(60)
+        case .endOfCurrentTrack:
+            return .endOfCurrentTrack
+        }
+    }
+}
 
 /// Thread-safe storage for `PreferredAudioQuality` so the `@Sendable` `StreamURLResolver`
 /// can read the latest user preference without capturing `@MainActor` `AppCoordinator`.
@@ -37,6 +119,14 @@ private final class QualityPreferenceBox: @unchecked Sendable {
 public final class AppCoordinator {
     public static let shared = AppCoordinator()
 
+    private enum StorageKeys {
+        static let recentTracks = "com.dualtune.recentTracks"
+        static let searchHistory = "com.dualtune.searchHistory"
+        static let favoriteTrackIDs = "com.dualtune.favoriteTrackIDs"
+        static let appearanceMode = "com.dualtune.appearanceMode"
+        static let defaultSleepTimerPreset = "com.dualtune.defaultSleepTimerPreset"
+    }
+
     public let keychain: KeychainStore
     public let sourceHub: MusicSourceHub
     public let audioEngine: StreamAudioEngine
@@ -56,6 +146,26 @@ public final class AppCoordinator {
             )
         }
     }
+
+    public var appearanceMode: AppAppearanceMode {
+        didSet {
+            guard appearanceMode != oldValue else { return }
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: StorageKeys.appearanceMode)
+        }
+    }
+
+    public var defaultSleepTimerPreset: DefaultSleepTimerPreset {
+        didSet {
+            guard defaultSleepTimerPreset != oldValue else { return }
+            UserDefaults.standard.set(defaultSleepTimerPreset.rawValue, forKey: StorageKeys.defaultSleepTimerPreset)
+        }
+    }
+
+    // MARK: - Local History & Favorites
+
+    public private(set) var recentTracks: [Track] = []
+    public private(set) var searchHistory: [String] = []
+    public private(set) var favoriteTrackIDs: Set<String> = []
 
     // MARK: - Search State
 
@@ -83,12 +193,16 @@ public final class AppCoordinator {
 
     // MARK: - UI Presentation
 
+    public var selectedRootTab: RootTab = .home
     public var isPresentingPlayerSheet: Bool = false
+    public var isPresentingProfileSheet: Bool = false
     public var transientToast: String? = nil
 
     @ObservationIgnored private var hasBootstrapped = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private let qualityBox = QualityPreferenceBox()
+    @ObservationIgnored private var recentTrackCancellable: AnyCancellable?
+    @ObservationIgnored private var lastRecordedTrackID: String?
 
     public init(
         keychain: KeychainStore = .shared,
@@ -104,6 +218,24 @@ public final class AppCoordinator {
         self.logger = logger
         self.preferredQuality = qualityBox.get()
 
+        if let rawAppearance = UserDefaults.standard.string(forKey: StorageKeys.appearanceMode),
+           let parsedAppearance = AppAppearanceMode(rawValue: rawAppearance) {
+            self.appearanceMode = parsedAppearance
+        } else {
+            self.appearanceMode = .system
+        }
+
+        if let rawTimer = UserDefaults.standard.string(forKey: StorageKeys.defaultSleepTimerPreset),
+           let parsedTimer = DefaultSleepTimerPreset(rawValue: rawTimer) {
+            self.defaultSleepTimerPreset = parsedTimer
+        } else {
+            self.defaultSleepTimerPreset = .min30
+        }
+
+        self.recentTracks = Self.loadRecentTracks()
+        self.searchHistory = Self.loadSearchHistory()
+        self.favoriteTrackIDs = Self.loadFavoriteTrackIDs()
+
         sleepTimer.attach(to: audioEngine)
 
         let hub = sourceHub
@@ -116,6 +248,15 @@ public final class AppCoordinator {
             let targetQuality = qualityStorage.get()
             return try await hub.resolvePlayableURL(for: track, preferredQuality: targetQuality)
         }
+
+        self.recentTrackCancellable = audioEngine.snapshotPublisher
+            .map(\.currentTrack)
+            .sink { [weak self] track in
+                guard let track else { return }
+                Task { @MainActor [weak self] in
+                    self?.recordRecentTrackIfNeeded(track)
+                }
+            }
     }
 
     // MARK: - Lifecycle
@@ -127,9 +268,26 @@ public final class AppCoordinator {
 
         logger.info(
             category: .auth,
-            "DualTune Phase 1 bootstrapped; checking persisted platform credentials"
+            "DualTune bootstrapped; checking persisted platform credentials"
         )
         await refreshAllAuthStatuses()
+
+        let hasAnySession = authStatuses.values.contains { $0.isAuthenticated }
+        if hasAnySession && playlists.isEmpty {
+            await refreshPlaylists()
+        }
+    }
+
+    // MARK: - Account Profile Convenience
+
+    /// Returns the first authenticated account (used for top-right avatar display).
+    public var primaryAuthenticatedAccount: UserAccount? {
+        for platform in MusicPlatform.allCases {
+            if let account = authStatuses[platform]?.account {
+                return account
+            }
+        }
+        return nil
     }
 
     // MARK: - Search & Playback Actions
@@ -141,6 +299,8 @@ public final class AppCoordinator {
             searchPlatformErrors = [:]
             return
         }
+
+        recordSearchHistory(trimmed)
 
         isSearching = true
         defer { isSearching = false }
@@ -166,6 +326,11 @@ public final class AppCoordinator {
         audioEngine.play(track: track)
     }
 
+    public func playNextTrack(_ track: Track) {
+        audioEngine.insertNext(track)
+        showToast("将在下一首播放：\(track.title)")
+    }
+
     public func enqueueTrack(_ track: Track) {
         audioEngine.enqueue(track)
         showToast("已加入队列：\(track.title)")
@@ -173,6 +338,91 @@ public final class AppCoordinator {
 
     public func seek(to time: TimeInterval) async {
         audioEngine.seek(to: time)
+    }
+
+    public func selectAudioQuality(_ quality: PreferredAudioQuality, reloadCurrentTrack: Bool = true) {
+        preferredQuality = quality
+        showToast("音质已切换为：\(quality.displayTitle)")
+        if reloadCurrentTrack && audioEngine.snapshot.currentTrack != nil {
+            audioEngine.reloadCurrentTrackPreservingPosition()
+        }
+    }
+
+    public func isFavorite(_ track: Track) -> Bool {
+        favoriteTrackIDs.contains(track.id)
+    }
+
+    public func toggleFavorite(_ track: Track) {
+        if favoriteTrackIDs.contains(track.id) {
+            favoriteTrackIDs.remove(track.id)
+        } else {
+            favoriteTrackIDs.insert(track.id)
+        }
+        UserDefaults.standard.set(Array(favoriteTrackIDs), forKey: StorageKeys.favoriteTrackIDs)
+    }
+
+    public func startDefaultSleepTimer() {
+        let option = defaultSleepTimerPreset.sleepTimerOption
+        sleepTimer.start(option: option)
+        showToast("已开启定时关闭：\(option.displayTitle)")
+    }
+
+    // MARK: - History Persistence
+
+    public func recordRecentTrack(_ track: Track) {
+        var updated = recentTracks.filter { $0.id != track.id }
+        updated.insert(track, at: 0)
+        if updated.count > 30 {
+            updated = Array(updated.prefix(30))
+        }
+        recentTracks = updated
+        if let data = try? JSONEncoder().encode(updated) {
+            UserDefaults.standard.set(data, forKey: StorageKeys.recentTracks)
+        }
+    }
+
+    private func recordRecentTrackIfNeeded(_ track: Track) {
+        guard lastRecordedTrackID != track.id else { return }
+        lastRecordedTrackID = track.id
+        recordRecentTrack(track)
+    }
+
+    public func recordSearchHistory(_ keyword: String) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = searchHistory.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        updated.insert(trimmed, at: 0)
+        if updated.count > 12 {
+            updated = Array(updated.prefix(12))
+        }
+        searchHistory = updated
+        UserDefaults.standard.set(updated, forKey: StorageKeys.searchHistory)
+    }
+
+    public func removeSearchHistory(_ keyword: String) {
+        searchHistory.removeAll { $0 == keyword }
+        UserDefaults.standard.set(searchHistory, forKey: StorageKeys.searchHistory)
+    }
+
+    public func clearSearchHistory() {
+        searchHistory.removeAll()
+        UserDefaults.standard.removeObject(forKey: StorageKeys.searchHistory)
+    }
+
+    private static func loadRecentTracks() -> [Track] {
+        guard let data = UserDefaults.standard.data(forKey: StorageKeys.recentTracks),
+              let decoded = try? JSONDecoder().decode([Track].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func loadSearchHistory() -> [String] {
+        UserDefaults.standard.stringArray(forKey: StorageKeys.searchHistory) ?? []
+    }
+
+    private static func loadFavoriteTrackIDs() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: StorageKeys.favoriteTrackIDs) ?? [])
     }
 
     // MARK: - Playlists

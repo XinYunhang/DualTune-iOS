@@ -3,6 +3,7 @@ import SwiftUI
 /// Unified rounded cover artwork view with smooth image loading and calm fallback gradient.
 struct ArtworkThumbnailView: View {
     let url: URL?
+    var large = false
     var cornerRadius: CGFloat = 10
     var fallbackSymbol: String = "music.note"
     var fallbackAccent: Color = .secondary
@@ -10,7 +11,7 @@ struct ArtworkThumbnailView: View {
     var body: some View {
         Group {
             if let url {
-                CachedAsyncImage(url: url) { image in
+                CachedAsyncImage(url: url, large: large) { image in
                     image
                         .resizable()
                         .scaledToFill()

@@ -138,7 +138,7 @@ public final class AppCoordinator {
 
     // MARK: - Preferences
 
-    public var preferredQuality: PreferredAudioQuality {
+    public private(set) var preferredQuality: PreferredAudioQuality {
         didSet {
             guard preferredQuality != oldValue else { return }
             qualityBox.set(preferredQuality)
@@ -436,9 +436,10 @@ public final class AppCoordinator {
     }
 
     public func selectAudioQuality(_ quality: PreferredAudioQuality, reloadCurrentTrack: Bool = true) {
+        guard quality != preferredQuality || reloadCurrentTrack else { return }
         preferredQuality = quality
         audioEngine.invalidatePrefetchCache()
-        showToast("音质已切换为：\(quality.displayTitle)")
+        showToast(reloadCurrentTrack ? "已选择\(quality.displayTitle)" : "下次播放使用\(quality.displayTitle)")
         if reloadCurrentTrack && audioEngine.snapshot.currentTrack != nil {
             audioEngine.reloadCurrentTrackPreservingPosition()
         }
@@ -450,13 +451,8 @@ public final class AppCoordinator {
         }
     }
 
-    public func audioCacheSizeDescription() -> String {
-        AudioFileCacheManager.shared.formattedCacheSize()
-    }
-
-    public func clearAudioFileCache() {
-        AudioFileCacheManager.shared.clearAllCache()
-        showToast("已清理本地无损音频缓存")
+    func clearCachedLyricsInMemory() {
+        lyricsCache.removeAll()
     }
 
     public func isFavorite(_ track: Track) -> Bool {

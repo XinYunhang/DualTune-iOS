@@ -61,11 +61,20 @@ struct MiniPlayerBarView: View {
                         fallbackAccent: snapshot.currentTrack == nil ? Color.secondary : Color.accentColor
                     )
                     .frame(width: isInline ? 30 : 38, height: isInline ? 30 : 38)
+                    .overlay(alignment: .bottomTrailing) {
+                        if case let .failed(_, error) = snapshot.status {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .red)
+                                .font(.caption)
+                                .accessibilityLabel(error.localizedDescription)
+                        }
+                    }
 
                     VStack(alignment: .leading, spacing: isInline ? 1 : 2) {
                         HStack(spacing: 5) {
                             Text(snapshot.currentTrack?.title ?? "未在播放")
-                                .font(.subheadline.weight(.semibold))
+                                .font(isInline ? .caption.bold() : .subheadline.bold())
                                 .foregroundStyle(Color.primary)
                                 .lineLimit(1)
 
@@ -80,11 +89,13 @@ struct MiniPlayerBarView: View {
                             }
                         }
 
-                        Text(subtitleText)
-                            .font(.caption)
-                            .foregroundStyle(subtitleColor)
+                        Text(snapshot.currentTrack?.artistDisplay ?? "选择歌曲开始播放")
+                            .font(isInline ? .caption2 : .caption)
+                            .foregroundStyle(.secondary)
+                            .truncationMode(.tail)
                             .lineLimit(1)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .contentShape(Rectangle())
@@ -129,30 +140,12 @@ struct MiniPlayerBarView: View {
                     .disabled(snapshot.queue.isEmpty)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .sensoryFeedback(.impact(weight: .light), trigger: playTrigger)
             .sensoryFeedback(.impact(weight: .light), trigger: nextTrigger)
         }
         .padding(.horizontal, isInline ? 10 : 14)
         .padding(.vertical, isInline ? 5 : 8)
-    }
-
-    private var subtitleText: String {
-        switch snapshot.status {
-        case let .failed(_, error):
-            return "\(error.shortCode): \(error.localizedDescription)"
-        case .resolvingStream:
-            return "正在解析音频直链..."
-        case .loading, .buffering:
-            return "正在缓冲音频流..."
-        default:
-            return snapshot.currentTrack?.artistDisplay ?? "选择歌曲开始播放"
-        }
-    }
-
-    private var subtitleColor: Color {
-        if case .failed = snapshot.status {
-            return .red
-        }
-        return .secondary
     }
 }

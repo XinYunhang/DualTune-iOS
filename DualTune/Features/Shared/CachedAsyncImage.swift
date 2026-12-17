@@ -6,6 +6,7 @@ import UIKit
 /// switches render immediately without flashing a placeholder frame.
 public struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     private let url: URL?
+    private let large: Bool
     private let content: (Image) -> Content
     private let placeholder: () -> Placeholder
 
@@ -14,23 +15,23 @@ public struct CachedAsyncImage<Content: View, Placeholder: View>: View {
 
     public init(
         url: URL?,
+        large: Bool = false,
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.url = url
+        self.large = large
         self.content = content
         self.placeholder = placeholder
     }
 
     private var resolvedUIImage: UIImage? {
         guard let url else { return nil }
-        if let memoryHit = ImageCacheManager.shared.cachedImage(for: url) {
+        if loadedURL == url, let loadedImage { return loadedImage }
+        if let memoryHit = ImageCacheManager.shared.cachedImage(for: url, large: large) {
             return memoryHit
         }
-        if loadedURL == url {
-            return loadedImage
-        }
-        return nil
+        return large ? ImageCacheManager.shared.cachedImage(for: url) : nil
     }
 
     public var body: some View {
@@ -48,13 +49,13 @@ public struct CachedAsyncImage<Content: View, Placeholder: View>: View {
                 return
             }
 
-            if let memoryHit = ImageCacheManager.shared.cachedImage(for: url) {
+            if let memoryHit = ImageCacheManager.shared.cachedImage(for: url, large: large) {
                 loadedURL = url
                 loadedImage = memoryHit
                 return
             }
 
-            let fetched = await ImageCacheManager.shared.loadImage(for: url)
+            let fetched = await ImageCacheManager.shared.loadImage(for: url, large: large)
             guard !Task.isCancelled else { return }
             loadedURL = url
             loadedImage = fetched

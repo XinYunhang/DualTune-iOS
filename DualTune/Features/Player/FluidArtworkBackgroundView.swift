@@ -144,33 +144,21 @@ private final class ArtworkPaletteCache {
         if let existing = cache[url] {
             return existing
         }
-        do {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 10
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                return nil
+        guard let cgImage = await ImageCacheManager.shared.loadImage(for: url, large: true)?.cgImage,
+              !Task.isCancelled else { return nil }
+        let extracted = await Task.detached(priority: .utility) {
+            Self.sampleColors(from: cgImage)
+        }.value
+        if let extracted {
+            if cache.count > 64, let firstKey = cache.keys.first {
+                cache.removeValue(forKey: firstKey)
             }
-            let extracted = await Task.detached(priority: .utility) {
-                Self.sampleColors(from: data)
-            }.value
-            if let extracted {
-                if cache.count > 64, let firstKey = cache.keys.first {
-                    cache.removeValue(forKey: firstKey)
-                }
-                cache[url] = extracted
-            }
-            return extracted
-        } catch {
-            return nil
+            cache[url] = extracted
         }
+        return extracted
     }
 
-    private nonisolated static func sampleColors(from data: Data) -> [Color]? {
-        guard let image = UIImage(data: data), let cgImage = image.cgImage else {
-            return nil
-        }
-
+    private nonisolated static func sampleColors(from cgImage: CGImage) -> [Color]? {
         let sampleSize = 12
         let bytesPerPixel = 4
         let bytesPerRow = bytesPerPixel * sampleSize

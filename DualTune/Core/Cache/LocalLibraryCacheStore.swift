@@ -300,6 +300,29 @@ public final class LocalLibraryCacheStore: @unchecked Sendable {
         try? FileManager.default.removeItem(at: playbackSessionFileURL)
     }
 
+    // Only downloaded metadata is disposable. Queue checkpoints and lyric offsets live outside these folders.
+    public func metadataCacheBytes() -> Int64 {
+        lock.withLock {
+            var total: Int64 = 0
+            for folder in [playlistsDirectoryURL, tracksDirectoryURL, lyricsDirectoryURL] {
+                let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])
+                for file in files ?? [] {
+                    total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                }
+            }
+            return total
+        }
+    }
+
+    public func clearMetadataCache() {
+        lock.withLock {
+            for folder in [playlistsDirectoryURL, tracksDirectoryURL, lyricsDirectoryURL] {
+                try? FileManager.default.removeItem(at: folder)
+            }
+            ensureDirectoriesExist()
+        }
+    }
+
     // MARK: - Helpers
 
     private func ensureDirectoriesExist() {

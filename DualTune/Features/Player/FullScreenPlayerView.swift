@@ -169,6 +169,7 @@ struct FullScreenPlayerView: View {
         let resting = !compact && !showsPauseSymbol
         return ArtworkThumbnailView(
             url: snapshot.currentTrack?.coverURL,
+            large: true,
             cornerRadius: compact ? 8 : 12,
             fallbackSymbol: "music.note",
             fallbackAccent: .white

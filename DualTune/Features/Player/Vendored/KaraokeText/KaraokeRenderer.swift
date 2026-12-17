@@ -113,48 +113,59 @@ struct KaraokeRenderer: TextRenderer {
                 }
             }
 
-            let maskRect = r.insetBy(dx: -2, dy: -2)
+            let localEdge = edge - item.cumX   // lit edge position within this glyph
 
-            // Dim layer (unsung base color).
-            base.drawLayer { (l: inout GraphicsContext) in
-                l.draw(item.slice)
-                l.blendMode = .sourceIn
-                l.fill(Path(maskRect), with: .color(config.dimColor))
+            // Fast Path 1: Unsung glyph — direct draw with foreground opacity, zero drawLayer.
+            if localEdge + feather <= 0 {
+                var dimCtx = base
+                dimCtx.opacity = 0.36
+                dimCtx.draw(item.slice)
+                continue
             }
 
-            // Lit layer (sweep reveal + glow).
-            let localEdge = edge - item.cumX   // lit edge position within this glyph
-            guard localEdge + feather > 0 else { continue }
+            // Fast Path 2: Fully sung glyph — direct draw with single subtle glow, zero drawLayer.
+            if localEdge >= r.width + 2 {
+                var litCtx = base
+                if glow > 0.02 {
+                    litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
+                }
+                litCtx.draw(item.slice)
+                continue
+            }
+
+            // Transition Path: Only the glyph currently crossing the sweep edge renders dim base + feathered mask.
+            var dimCtx = base
+            dimCtx.opacity = 0.36
+            dimCtx.draw(item.slice)
+
+            let maskRect = r.insetBy(dx: -2, dy: -2)
+            let w = max(maskRect.width, 1)
+            let solidFrac = kClamp01(Double((localEdge + 2) / w))
+            let fadeFrac = min(
+                max(kClamp01(Double((localEdge + 2 + feather) / w)), solidFrac + 0.0001),
+                1.0
+            )
 
             var litCtx = base
             if glow > 0.02 {
-                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.62 * glow),
-                                         radius: config.glowRadius))
-                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.30 * glow),
-                                         radius: config.glowRadius * 2.6))
+                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
             }
             litCtx.drawLayer { (l: inout GraphicsContext) in
                 l.draw(item.slice)
-                l.blendMode = .sourceIn
-                l.fill(Path(maskRect), with: .color(config.litColor))
-                if localEdge < r.width + 2 {
-                    // Feathered mask: fully lit left of the edge, fading out
-                    // across `feather` points to the right.
-                    let w = maskRect.width
-                    let solidFrac = kClamp01(Double((localEdge + 2) / w))
-                    let fadeFrac = min(max(kClamp01(Double((localEdge + 2 + feather) / w)),
-                                           solidFrac + 0.0001), 1.0)
-                    l.blendMode = .destinationIn
-                    l.fill(Path(maskRect), with: .linearGradient(
+                l.blendMode = .destinationIn
+                l.fill(
+                    Path(maskRect),
+                    with: .linearGradient(
                         Gradient(stops: [
                             .init(color: .white, location: 0),
                             .init(color: .white, location: solidFrac),
                             .init(color: .white.opacity(0), location: fadeFrac),
-                            .init(color: .white.opacity(0), location: 1),
+                            .init(color: .white.opacity(0), location: 1)
                         ]),
                         startPoint: CGPoint(x: maskRect.minX, y: maskRect.midY),
-                        endPoint: CGPoint(x: maskRect.maxX, y: maskRect.midY)))
-                }
+                        endPoint: CGPoint(x: maskRect.maxX, y: maskRect.midY)
+                    )
+                )
             }
         }
     }

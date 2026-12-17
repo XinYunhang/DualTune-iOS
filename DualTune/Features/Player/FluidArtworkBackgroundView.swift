@@ -5,6 +5,7 @@ import UIKit
 /// and `1orgar/amr-client-ios` (`AmbientBackdropView` Reduce Motion handling).
 struct FluidArtworkBackgroundView: View {
     let artworkURL: URL?
+    var isPaused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var palette: [Color] = Self.defaultPalette
@@ -18,8 +19,8 @@ struct FluidArtworkBackgroundView: View {
     ]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate * 0.22
+        TimelineView(.animation(minimumInterval: 1.0 / 12.0, paused: reduceMotion || isPaused)) { context in
+            let t = (reduceMotion || isPaused) ? 0.0 : context.date.timeIntervalSinceReferenceDate * 0.22
             let spots = makeColorSpots(phase: t)
 
             ZStack {
@@ -64,6 +65,7 @@ struct FluidArtworkBackgroundView: View {
                     endPoint: .bottom
                 )
             }
+            .drawingGroup()
             .ignoresSafeArea(.all)
         }
         .ignoresSafeArea(.all)

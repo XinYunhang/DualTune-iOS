@@ -1,6 +1,19 @@
 import AVFoundation
 import Combine
 import Foundation
+import Observation
+
+/// Lightweight observable store holding high-frequency time/duration values so periodic ticks
+/// invalidate ONLY progress scrubbers instead of the entire player view hierarchy.
+@MainActor
+@Observable
+public final class PlaybackTimeStore {
+    public var currentTime: TimeInterval = 0
+    public var duration: TimeInterval = 0
+    public var bufferedTime: TimeInterval = 0
+
+    public init() {}
+}
 
 /// Thread-safe holder so tasks, KVO observations, and NotificationCenter tokens can be cleaned up in `deinit`
 /// without triggering Swift strict concurrency errors on `@MainActor`-isolated properties.
@@ -95,6 +108,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private static let normalPlaybackVolume: Float = 1.0
 
     public let engineIdentifier = "avplayer.stream"
+    public let timeStore = PlaybackTimeStore()
 
     @Published public private(set) var snapshot: PlaybackSnapshot = .empty {
         didSet {
@@ -117,6 +131,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
     private var streamResolver: StreamURLResolver?
     private var playbackGeneration: UInt64 = 0
+    private var pendingSeekTarget: TimeInterval? = nil
+    private var seekGeneration: UInt64 = 0
     private var timeObserverToken: Any?
 
     private var currentItemID: String?
@@ -350,10 +366,16 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     public func clearQueue() {
         resourceBox.replaceResolveTask(nil)
         playbackGeneration &+= 1
+        pendingSeekTarget = nil
+        seekGeneration &+= 1
 
         clearCurrentPlayerItem()
         player.pause()
         nowPlayingController.clear()
+
+        timeStore.currentTime = 0
+        timeStore.duration = 0
+        timeStore.bufferedTime = 0
 
         updateSnapshot { state in
             state = PlaybackSnapshot(
@@ -386,6 +408,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         wasPlayingBeforeInterruption = false
 
         guard let track = snapshot.currentTrack else { return }
+        let exactTime = precisePlaybackTime()
+        timeStore.currentTime = exactTime
         updateSnapshot { state in
             state = PlaybackSnapshot(
                 status: .paused(track),
@@ -393,14 +417,17 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 currentStream: state.currentStream,
                 queue: state.queue,
                 currentIndex: state.currentIndex,
-                currentTime: state.currentTime,
-                duration: state.duration,
-                bufferedTime: state.bufferedTime,
+                currentTime: exactTime,
+                duration: timeStore.duration > 0 ? timeStore.duration : state.duration,
+                bufferedTime: timeStore.bufferedTime,
                 volume: player.volume,
                 queueMode: state.queueMode
             )
         }
-        nowPlayingController.update(with: snapshot, force: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.nowPlayingController.update(with: self.snapshot, force: true)
+        }
         logger.logPlayerEvent(event: "pause", trackID: track.id)
     }
 
@@ -423,6 +450,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
         activateAudioSessionIfNeeded()
         player.play()
+        let exactTime = precisePlaybackTime()
+        timeStore.currentTime = exactTime
         updateSnapshot { state in
             state = PlaybackSnapshot(
                 status: .playing(track),
@@ -430,24 +459,33 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 currentStream: state.currentStream,
                 queue: state.queue,
                 currentIndex: state.currentIndex,
-                currentTime: state.currentTime,
-                duration: state.duration,
-                bufferedTime: state.bufferedTime,
+                currentTime: exactTime,
+                duration: timeStore.duration > 0 ? timeStore.duration : state.duration,
+                bufferedTime: timeStore.bufferedTime,
                 volume: player.volume,
                 queueMode: state.queueMode
             )
         }
-        nowPlayingController.update(with: snapshot, force: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.nowPlayingController.update(with: self.snapshot, force: true)
+        }
         logger.logPlayerEvent(event: "resume", trackID: track.id)
     }
 
     public func stop() {
         resourceBox.replaceResolveTask(nil)
         playbackGeneration &+= 1
+        pendingSeekTarget = nil
+        seekGeneration &+= 1
 
         clearCurrentPlayerItem()
         player.pause()
         nowPlayingController.clear()
+
+        timeStore.currentTime = 0
+        timeStore.duration = 0
+        timeStore.bufferedTime = 0
 
         updateSnapshot { state in
             state = PlaybackSnapshot(
@@ -471,10 +509,25 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         advanceToNext(autoTriggered: false)
     }
 
+    /// Returns the live hardware playback position directly from `AVPlayer` (or the locked seek target
+    /// while an asynchronous seek is still in flight), eliminating periodic-observer staleness.
+    public func precisePlaybackTime() -> TimeInterval {
+        if let locked = pendingSeekTarget {
+            return locked
+        }
+        if player.currentItem != nil {
+            let live = CMTimeGetSeconds(player.currentTime())
+            if live.isFinite && live >= 0 {
+                return live
+            }
+        }
+        return timeStore.currentTime
+    }
+
     public func previous() {
         guard !snapshot.queue.isEmpty else { return }
 
-        if snapshot.currentTime > 3.0, snapshot.currentTrack != nil {
+        if precisePlaybackTime() > 3.0, snapshot.currentTrack != nil {
             seek(to: 0)
             if !snapshot.isPlaying {
                 resume()
@@ -493,45 +546,46 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     public func seek(to time: TimeInterval) {
-        let clamped = max(0, snapshot.duration > 0 ? min(time, snapshot.duration) : time)
+        let effectiveDuration = max(timeStore.duration, snapshot.duration)
+        let clamped = max(0, effectiveDuration > 0 ? min(time, effectiveDuration) : time)
         let targetCMTime = CMTime(seconds: clamped, preferredTimescale: 600)
+
+        pendingSeekTarget = clamped
+        seekGeneration &+= 1
+        let expectedSeekGen = seekGeneration
+        timeStore.currentTime = clamped
 
         player.seek(to: targetCMTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
-                guard let self, finished else { return }
-                self.updateSnapshot { state in
-                    state = PlaybackSnapshot(
-                        status: state.status,
-                        currentTrack: state.currentTrack,
-                        currentStream: state.currentStream,
-                        queue: state.queue,
-                        currentIndex: state.currentIndex,
-                        currentTime: clamped,
-                        duration: state.duration,
-                        bufferedTime: state.bufferedTime,
-                        volume: self.player.volume,
-                        queueMode: state.queueMode
-                    )
+                guard let self, self.seekGeneration == expectedSeekGen else { return }
+                self.pendingSeekTarget = nil
+
+                let settledTime: TimeInterval
+                if finished {
+                    let live = CMTimeGetSeconds(self.player.currentTime())
+                    settledTime = (live.isFinite && live >= 0) ? live : clamped
+                } else {
+                    let live = CMTimeGetSeconds(self.player.currentTime())
+                    settledTime = (live.isFinite && live >= 0) ? live : clamped
                 }
-                self.nowPlayingController.update(with: self.snapshot, force: true)
+                self.timeStore.currentTime = settledTime
+
+                let syncedSnapshot = PlaybackSnapshot(
+                    status: self.snapshot.status,
+                    currentTrack: self.snapshot.currentTrack,
+                    currentStream: self.snapshot.currentStream,
+                    queue: self.snapshot.queue,
+                    currentIndex: self.snapshot.currentIndex,
+                    currentTime: settledTime,
+                    duration: self.timeStore.duration > 0 ? self.timeStore.duration : self.snapshot.duration,
+                    bufferedTime: self.timeStore.bufferedTime,
+                    volume: self.player.volume,
+                    queueMode: self.snapshot.queueMode
+                )
+                self.nowPlayingController.update(with: syncedSnapshot, force: true)
             }
         }
 
-        updateSnapshot { state in
-            state = PlaybackSnapshot(
-                status: state.status,
-                currentTrack: state.currentTrack,
-                currentStream: state.currentStream,
-                queue: state.queue,
-                currentIndex: state.currentIndex,
-                currentTime: clamped,
-                duration: state.duration,
-                bufferedTime: state.bufferedTime,
-                volume: player.volume,
-                queueMode: state.queueMode
-            )
-        }
-        nowPlayingController.update(with: snapshot, force: true)
         logger.debug(
             category: .audio,
             "Seek requested",
@@ -585,7 +639,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     public func reloadCurrentTrackPreservingPosition() {
         guard let currentTrack = snapshot.currentTrack else { return }
         let currentIndex = snapshot.currentIndex ?? 0
-        let resumeTime = max(0, snapshot.currentTime)
+        let resumeTime = max(0, precisePlaybackTime())
         let wasPlaying = snapshot.isPlaying
 
         logger.info(
@@ -616,10 +670,16 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     ) {
         resourceBox.replaceResolveTask(nil)
         playbackGeneration &+= 1
+        pendingSeekTarget = nil
+        seekGeneration &+= 1
         let expectedGeneration = playbackGeneration
 
         clearCurrentPlayerItem()
         player.pause()
+
+        timeStore.currentTime = resumeTime
+        timeStore.duration = track.duration
+        timeStore.bufferedTime = 0
 
         updateSnapshot { state in
             state = PlaybackSnapshot(
@@ -950,7 +1010,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     // MARK: - AVPlayer & AVPlayerItem Observation
 
     private func observePlayerStateAndTime() {
-        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(
             forInterval: interval,
             queue: .main
@@ -1090,16 +1150,21 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             return
         }
 
-        let safeCurrent = seconds.isFinite && seconds >= 0 ? seconds : snapshot.currentTime
+        // Suppress stale ticks while an asynchronous zero-tolerance seek is still settling.
+        guard pendingSeekTarget == nil else {
+            return
+        }
+
+        let safeCurrent = seconds.isFinite && seconds >= 0 ? seconds : timeStore.currentTime
         let rawDuration = CMTimeGetSeconds(item.duration)
         let effectiveDuration: TimeInterval
         if rawDuration.isFinite && rawDuration > 0 {
             effectiveDuration = rawDuration
         } else {
-            effectiveDuration = snapshot.duration > 0 ? snapshot.duration : track.duration
+            effectiveDuration = timeStore.duration > 0 ? timeStore.duration : track.duration
         }
 
-        var buffered = snapshot.bufferedTime
+        var buffered = timeStore.bufferedTime
         if let firstRange = item.loadedTimeRanges.first?.timeRangeValue {
             let rangeEnd = CMTimeGetSeconds(CMTimeRangeGetEnd(firstRange))
             if rangeEnd.isFinite && rangeEnd >= 0 {
@@ -1107,19 +1172,27 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             }
         }
 
-        updateSnapshot { state in
-            state = PlaybackSnapshot(
-                status: state.status,
-                currentTrack: state.currentTrack,
-                currentStream: state.currentStream,
-                queue: state.queue,
-                currentIndex: state.currentIndex,
-                currentTime: safeCurrent,
-                duration: effectiveDuration,
-                bufferedTime: buffered,
-                volume: player.volume,
-                queueMode: state.queueMode
-            )
+        timeStore.currentTime = safeCurrent
+        timeStore.duration = effectiveDuration
+        timeStore.bufferedTime = buffered
+
+        // Broadcast full PlaybackSnapshot ONLY when duration meaningfully changes,
+        // keeping high-frequency ticks isolated to `timeStore`.
+        if abs(effectiveDuration - snapshot.duration) > 0.5 {
+            updateSnapshot { state in
+                state = PlaybackSnapshot(
+                    status: state.status,
+                    currentTrack: state.currentTrack,
+                    currentStream: state.currentStream,
+                    queue: state.queue,
+                    currentIndex: state.currentIndex,
+                    currentTime: safeCurrent,
+                    duration: effectiveDuration,
+                    bufferedTime: buffered,
+                    volume: player.volume,
+                    queueMode: state.queueMode
+                )
+            }
         }
     }
 
@@ -1156,6 +1229,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         }
 
         guard nextStatus != snapshot.status else { return }
+        let liveTime = precisePlaybackTime()
+        timeStore.currentTime = liveTime
         updateSnapshot { state in
             state = PlaybackSnapshot(
                 status: nextStatus,
@@ -1163,9 +1238,9 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 currentStream: state.currentStream,
                 queue: state.queue,
                 currentIndex: state.currentIndex,
-                currentTime: state.currentTime,
-                duration: state.duration,
-                bufferedTime: state.bufferedTime,
+                currentTime: liveTime,
+                duration: timeStore.duration > 0 ? timeStore.duration : state.duration,
+                bufferedTime: timeStore.bufferedTime,
                 volume: player.volume,
                 queueMode: state.queueMode
             )
@@ -1187,6 +1262,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             break
         case .readyToPlay:
             let validDuration = durationSeconds.isFinite && durationSeconds > 0 ? durationSeconds : track.duration
+            timeStore.duration = validDuration
             logger.logPlayerEvent(
                 event: "item.readyToPlay",
                 trackID: track.id,

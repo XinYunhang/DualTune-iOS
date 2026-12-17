@@ -1,6 +1,7 @@
 // Extended from WillSuo-Github/KaraokeText (MIT License — Copyright (c) 2026 WillSuo)
-// Adds SwiftUI `TextAttribute`-tagged word-level timing support so multi-line wrapped lyrics
-// sweep accurately per word/character across CJK and English phrases.
+// High-performance SwiftUI `TextRenderer` using `WordTimingAttribute` tags.
+// GPU fast-path: unsung and fully sung glyphs draw directly with zero `drawLayer` offscreen passes;
+// ONLY the 1–2 glyphs crossing the live feathered sweep edge use an offscreen mask pass.
 
 import SwiftUI
 
@@ -19,7 +20,7 @@ struct WordTimedKaraokeRenderer: TextRenderer {
     var config: KaraokeConfiguration
 
     var displayPadding: EdgeInsets {
-        let glowPad = config.glowStrength > 0 ? config.glowRadius * 2.6 * 2 + 6 : 6
+        let glowPad = config.glowStrength > 0 ? max(config.glowRadius, 4) * 3 + 6 : 6
         return EdgeInsets(
             top: glowPad + config.bounceHeight * 1.3,
             leading: glowPad,
@@ -144,49 +145,59 @@ struct WordTimedKaraokeRenderer: TextRenderer {
                 }
             }
 
-            let maskRect = r.insetBy(dx: -2, dy: -2)
+            let localEdge = edge - item.cumInWord
 
-            // Unsung dim layer
-            base.drawLayer { (l: inout GraphicsContext) in
-                l.draw(item.slice)
-                l.blendMode = .sourceIn
-                l.fill(Path(maskRect), with: .color(config.dimColor))
+            // Fast Path 1: Unsung glyph — direct draw with foreground opacity, zero offscreen drawLayer.
+            if localEdge + feather <= 0 {
+                var dimCtx = base
+                dimCtx.opacity = 0.36
+                dimCtx.draw(item.slice)
+                continue
             }
 
-            let localEdge = edge - item.cumInWord
-            guard localEdge + feather > 0 else { continue }
+            // Fast Path 2: Fully sung glyph — direct draw with single subtle glow, zero offscreen drawLayer.
+            if localEdge >= r.width + 2 {
+                var litCtx = base
+                if glow > 0.02 {
+                    litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
+                }
+                litCtx.draw(item.slice)
+                continue
+            }
+
+            // Transition Path: Only the glyph currently crossing the sweep edge renders dim base + feathered mask.
+            var dimCtx = base
+            dimCtx.opacity = 0.36
+            dimCtx.draw(item.slice)
+
+            let maskRect = r.insetBy(dx: -2, dy: -2)
+            let w = max(maskRect.width, 1)
+            let solidFrac = kClamp01(Double((localEdge + 2) / w))
+            let fadeFrac = min(
+                max(kClamp01(Double((localEdge + 2 + feather) / w)), solidFrac + 0.0001),
+                1.0
+            )
 
             var litCtx = base
             if glow > 0.02 {
-                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.58 * glow), radius: config.glowRadius))
-                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.28 * glow), radius: config.glowRadius * 2.4))
+                litCtx.addFilter(.shadow(color: config.glowColor.opacity(0.45 * glow), radius: 3.5))
             }
             litCtx.drawLayer { (l: inout GraphicsContext) in
                 l.draw(item.slice)
-                l.blendMode = .sourceIn
-                l.fill(Path(maskRect), with: .color(config.litColor))
-                if localEdge < r.width + 2 {
-                    let w = max(maskRect.width, 1)
-                    let solidFrac = kClamp01(Double((localEdge + 2) / w))
-                    let fadeFrac = min(
-                        max(kClamp01(Double((localEdge + 2 + feather) / w)), solidFrac + 0.0001),
-                        1.0
+                l.blendMode = .destinationIn
+                l.fill(
+                    Path(maskRect),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: .white, location: 0),
+                            .init(color: .white, location: solidFrac),
+                            .init(color: .white.opacity(0), location: fadeFrac),
+                            .init(color: .white.opacity(0), location: 1)
+                        ]),
+                        startPoint: CGPoint(x: maskRect.minX, y: maskRect.midY),
+                        endPoint: CGPoint(x: maskRect.maxX, y: maskRect.midY)
                     )
-                    l.blendMode = .destinationIn
-                    l.fill(
-                        Path(maskRect),
-                        with: .linearGradient(
-                            Gradient(stops: [
-                                .init(color: .white, location: 0),
-                                .init(color: .white, location: solidFrac),
-                                .init(color: .white.opacity(0), location: fadeFrac),
-                                .init(color: .white.opacity(0), location: 1)
-                            ]),
-                            startPoint: CGPoint(x: maskRect.minX, y: maskRect.midY),
-                            endPoint: CGPoint(x: maskRect.maxX, y: maskRect.midY)
-                        )
-                    )
-                }
+                )
             }
         }
     }
@@ -202,6 +213,7 @@ struct WordTimedKaraokeLineView: View {
         if let words = line.words, !words.isEmpty {
             taggedText(words: words)
                 .font(.system(size: 29, weight: .bold))
+                .foregroundStyle(Color.white)
                 .multilineTextAlignment(.leading)
                 .textRenderer(
                     WordTimedKaraokeRenderer(
@@ -214,6 +226,7 @@ struct WordTimedKaraokeLineView: View {
         } else {
             Text(line.text)
                 .font(.system(size: 29, weight: .bold))
+                .foregroundStyle(Color.white)
                 .multilineTextAlignment(.leading)
                 .karaoke(
                     time: time,

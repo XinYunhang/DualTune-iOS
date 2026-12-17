@@ -1,25 +1,10 @@
 import SwiftUI
 
 /// Root 4-tab Apple Music-inspired shell with unified native iOS 26 Liquid Glass tab bar,
-/// adaptive bottom playback accessory, and a top-level ZStack player presentation overlay
-/// eliminating `.fullScreenCover` dismissal black screens.
+/// adaptive bottom playback accessory, and a top-level ZStack player overlay.
+/// Avoids per-pixel drag binding on `TabView` so player pull-to-dismiss never re-samples Liquid Glass.
 struct RootTabView: View {
     @Bindable var coordinator: AppCoordinator
-    @State private var playerDragOffsetY: CGFloat = 0
-
-    private var playerDragProgress: CGFloat {
-        min(max(0, playerDragOffsetY / 380.0), 1.0)
-    }
-
-    private var backgroundScale: CGFloat {
-        guard coordinator.isPresentingPlayerSheet else { return 1.0 }
-        return 0.94 + 0.06 * playerDragProgress
-    }
-
-    private var backgroundDimOpacity: Double {
-        guard coordinator.isPresentingPlayerSheet else { return 0.0 }
-        return 0.28 * Double(1.0 - playerDragProgress)
-    }
 
     var body: some View {
         ZStack {
@@ -46,33 +31,30 @@ struct RootTabView: View {
             .tabBarMinimizeBehavior(.onScrollDown)
             .tabViewBottomAccessory {
                 MiniPlayerBarView(audioEngine: coordinator.audioEngine) {
-                    playerDragOffsetY = 0
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
                         coordinator.isPresentingPlayerSheet = true
                     }
                 }
             }
-            .clippedIfCovered(radius: coordinator.isPresentingPlayerSheet ? 24 * (1.0 - playerDragProgress) : 0)
-            .scaleEffect(backgroundScale)
+            .clippedIfCovered(active: coordinator.isPresentingPlayerSheet)
+            .scaleEffect(coordinator.isPresentingPlayerSheet ? 0.95 : 1.0)
             .overlay {
                 Color.black
-                    .opacity(backgroundDimOpacity)
+                    .opacity(coordinator.isPresentingPlayerSheet ? 0.26 : 0.0)
                     .ignoresSafeArea(.all)
                     .allowsHitTesting(false)
             }
             .allowsHitTesting(!coordinator.isPresentingPlayerSheet)
-            .animation(.spring(response: 0.42, dampingFraction: 0.86), value: coordinator.isPresentingPlayerSheet)
+            .animation(.spring(response: 0.40, dampingFraction: 0.86), value: coordinator.isPresentingPlayerSheet)
 
             if coordinator.isPresentingPlayerSheet {
                 FullScreenPlayerView(
                     coordinator: coordinator,
                     audioEngine: coordinator.audioEngine,
-                    sleepTimer: coordinator.sleepTimer,
-                    dismissDragOffsetY: $playerDragOffsetY
+                    sleepTimer: coordinator.sleepTimer
                 ) {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
                         coordinator.isPresentingPlayerSheet = false
-                        playerDragOffsetY = 0
                     }
                 }
                 .transition(.move(edge: .bottom))
@@ -102,9 +84,9 @@ struct RootTabView: View {
 
 private extension View {
     @ViewBuilder
-    func clippedIfCovered(radius: CGFloat) -> some View {
-        if radius > 0.5 {
-            clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+    func clippedIfCovered(active: Bool) -> some View {
+        if active {
+            clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         } else {
             self
         }

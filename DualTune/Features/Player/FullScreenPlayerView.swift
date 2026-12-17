@@ -7,54 +7,39 @@ private enum PlayerDisplayMode: Equatable, Sendable {
 }
 
 /// 1:1 Apple Music-inspired full-screen player overlay hosted in `RootTabView`'s top `ZStack`.
-/// Features zero-black-bar safe-area bleed, interactive pull-to-dismiss revealing the live underlying app,
-/// `@Namespace` matched-geometry artwork morphing into Lyrics view, and a persistent bottom control deck.
+/// Isolates high-frequency time updates into `PlayerProgressDeckView`, freezes background/lyric
+/// loops during drags and mode switches, and gives `AppleMusicLyricsView` full-bleed horizontal width.
 struct FullScreenPlayerView: View {
     @Bindable var coordinator: AppCoordinator
     @ObservedObject var audioEngine: StreamAudioEngine
     @ObservedObject var sleepTimer: SleepTimerManager
-    @Binding var dismissDragOffsetY: CGFloat
     let onDismiss: () -> Void
 
     @Namespace private var playerNamespace
     @StateObject private var volumeController = SystemVolumeController()
 
     @State private var displayMode: PlayerDisplayMode = .nowPlaying
-    @State private var isDraggingSlider = false
-    @State private var dragPreviewTime: TimeInterval = 0
-    @State private var pendingSeekLockUntil: Date? = nil
-    @State private var lockedTargetTime: TimeInterval = 0
+    @State private var dismissDragOffsetY: CGFloat = 0
+    @State private var isDraggingProgress: Bool = false
+    @State private var isModeTransitioning: Bool = false
+    @State private var modeTransitionTask: Task<Void, Never>?
 
     @State private var isShowingCustomTimerSheet = false
     @State private var isShowingDiagnosticsSheet = false
     @State private var customMinutesDraft: Int = 25
 
-    @State private var transportHapticTrigger: Int = 0
-    @State private var modeHapticTrigger: Int = 0
+    @State private var prevBounceTrigger: Int = 0
+    @State private var nextBounceTrigger: Int = 0
     @State private var favoriteHapticTrigger: Int = 0
     @State private var translationHapticTrigger: Int = 0
+    @State private var modeHapticTrigger: Int = 0
 
     private var snapshot: PlaybackSnapshot {
         audioEngine.snapshot
     }
 
-    private var displayedTime: TimeInterval {
-        if isDraggingSlider {
-            return dragPreviewTime
-        }
-        if let lockUntil = pendingSeekLockUntil, Date() < lockUntil {
-            return lockedTargetTime
-        }
-        return snapshot.currentTime
-    }
-
-    private var totalDuration: TimeInterval {
-        max(1, snapshot.duration > 0 ? snapshot.duration : (snapshot.currentTrack?.duration ?? 1))
-    }
-
-    private var progressFraction: Double {
-        guard totalDuration > 0 else { return 0 }
-        return min(max(0, displayedTime / totalDuration), 1)
+    private var isDraggingDown: Bool {
+        dismissDragOffsetY > 0
     }
 
     private var isTrialStream: Bool {
@@ -71,42 +56,50 @@ struct FullScreenPlayerView: View {
 
     var body: some View {
         ZStack {
-            FluidArtworkBackgroundView(artworkURL: snapshot.currentTrack?.coverURL)
-                .ignoresSafeArea(.all)
+            FluidArtworkBackgroundView(
+                artworkURL: snapshot.currentTrack?.coverURL,
+                isPaused: isDraggingDown || isModeTransitioning
+            )
+            .ignoresSafeArea(.all)
 
             VStack(spacing: 0) {
                 topHandleBar
+                    .padding(.horizontal, 24)
                     .gesture(pullToDismissGesture)
 
                 Group {
                     switch displayMode {
                     case .nowPlaying:
                         nowPlayingUpperStage
+                            .padding(.horizontal, 24)
                             .gesture(pullToDismissGesture)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .transition(.opacity)
                     case .lyrics:
                         lyricsUpperStage
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .transition(.opacity)
                     case .queue:
                         queueStage
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .padding(.horizontal, 24)
+                            .transition(.opacity)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if displayMode == .lyrics && activeLyricsHasTranslation {
                     floatingTranslationBar
-                        .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                        .padding(.horizontal, 24)
+                        .transition(.opacity.combined(with: .scale(scale: 0.88)))
                 }
 
                 if displayMode != .queue {
                     persistentControlDeck
+                        .padding(.horizontal, 24)
                         .transition(.opacity)
                 }
 
                 bottomModeBar
+                    .padding(.horizontal, 24)
             }
-            .padding(.horizontal, 24)
             .padding(.bottom, 12)
         }
         .overlay {
@@ -116,10 +109,13 @@ struct FullScreenPlayerView: View {
                 .opacity(0.001)
         }
         .preferredColorScheme(.dark)
-        .clippedIfDragging(radius: dismissDragOffsetY > 0 ? min(dismissDragOffsetY / 4, 38) : 0)
+        .clippedIfDragging(active: isDraggingDown)
         .offset(y: dismissDragOffsetY)
         .task(id: snapshot.currentTrack?.id) {
             coordinator.loadLyricsIfNeeded(for: snapshot.currentTrack)
+        }
+        .onDisappear {
+            modeTransitionTask?.cancel()
         }
         .sheet(isPresented: $isShowingCustomTimerSheet) {
             CustomSleepTimerSheet(initialMinutes: customMinutesDraft) { selectedMinutes in
@@ -145,7 +141,7 @@ struct FullScreenPlayerView: View {
     private var pullToDismissGesture: some Gesture {
         DragGesture(minimumDistance: 18, coordinateSpace: .global)
             .onChanged { value in
-                guard !isDraggingSlider, !volumeController.isUserDragging else { return }
+                guard !isDraggingProgress, !volumeController.isUserDragging else { return }
                 let dy = value.translation.height
                 let dx = abs(value.translation.width)
                 guard dy > 0, dy > dx else { return }
@@ -162,6 +158,21 @@ struct FullScreenPlayerView: View {
                     }
                 }
             }
+    }
+
+    // MARK: - Mode Transition Helper
+
+    private func switchDisplayMode(to target: PlayerDisplayMode) {
+        modeTransitionTask?.cancel()
+        isModeTransitioning = true
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+            displayMode = target
+        }
+        modeTransitionTask = Task {
+            try? await Task.sleep(nanoseconds: 340_000_000)
+            guard !Task.isCancelled else { return }
+            isModeTransitioning = false
+        }
     }
 
     // MARK: - Top Handle
@@ -381,16 +392,18 @@ struct FullScreenPlayerView: View {
         }
     }
 
-    // MARK: - Mode 2: Lyrics Upper Stage (Matched Artwork + Right Buttons + Scrollable Lyrics)
+    // MARK: - Mode 2: Lyrics Upper Stage (Matched Artwork + Right Buttons + Full-Bleed Lyrics)
 
     private var lyricsUpperStage: some View {
         VStack(spacing: 8) {
             lyricsTopCompactHeader
+                .padding(.horizontal, 24)
                 .gesture(pullToDismissGesture)
 
             AppleMusicLyricsView(
                 coordinator: coordinator,
-                audioEngine: audioEngine
+                audioEngine: audioEngine,
+                isPausedForTransition: isDraggingDown || isModeTransitioning
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -399,9 +412,8 @@ struct FullScreenPlayerView: View {
     private var lyricsTopCompactHeader: some View {
         HStack(spacing: 12) {
             Button {
-                withAnimation(.spring(response: 0.44, dampingFraction: 0.85)) {
-                    displayMode = .nowPlaying
-                }
+                PlayerHaptics.shared.triggerControlFeedback()
+                switchDisplayMode(to: .nowPlaying)
             } label: {
                 HStack(spacing: 12) {
                     ArtworkThumbnailView(
@@ -475,68 +487,25 @@ struct FullScreenPlayerView: View {
 
     private var persistentControlDeck: some View {
         VStack(spacing: 0) {
-            progressSection
-            transportSection
-                .padding(.top, 16)
-            volumeSection
-                .padding(.top, 16)
-                .padding(.bottom, 12)
-        }
-    }
-
-    private var progressSection: some View {
-        VStack(spacing: 4) {
-            FlatCapsuleSlider(
-                progress: progressFraction,
-                isEnabled: snapshot.currentTrack != nil,
-                onEditingChanged: { editing in
-                    if editing {
-                        if !isDraggingSlider {
-                            dragPreviewTime = displayedTime
-                            isDraggingSlider = true
-                        }
-                    } else if isDraggingSlider {
-                        isDraggingSlider = false
-                        let target = min(max(0, dragPreviewTime), totalDuration)
-                        lockedTargetTime = target
-                        pendingSeekLockUntil = Date().addingTimeInterval(0.45)
-                        Task {
-                            await coordinator.seek(to: target)
-                        }
-                    }
+            PlayerProgressDeckView(
+                timeStore: audioEngine.timeStore,
+                snapshot: snapshot,
+                isTrialStream: isTrialStream,
+                qualityBadgeLabel: activeQualityBadgeLabel,
+                onScrubbingChanged: { dragging in
+                    isDraggingProgress = dragging
                 },
-                onValueChanged: { ratio in
-                    dragPreviewTime = ratio * totalDuration
+                onSeekCommitted: { target in
+                    audioEngine.seek(to: target)
                 }
             )
 
-            HStack(alignment: .center) {
-                Text(formatTime(displayedTime))
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.55))
+            transportSection
+                .padding(.top, 16)
 
-                Spacer()
-
-                if let badgeLabel = activeQualityBadgeLabel {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 9, weight: .bold))
-                        Text(badgeLabel)
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(isTrialStream ? Color.orange : Color.white.opacity(0.84))
-                    .padding(.horizontal, 8)
-                    .frame(height: 18)
-                    .background(Color.white.opacity(0.14))
-                    .clipShape(Capsule(style: .continuous))
-                }
-
-                Spacer()
-
-                Text("-\(formatTime(max(0, totalDuration - displayedTime)))")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(0.55))
-            }
+            volumeSection
+                .padding(.top, 16)
+                .padding(.bottom, 12)
         }
     }
 
@@ -565,50 +534,57 @@ struct FullScreenPlayerView: View {
     }
 
     private var transportSection: some View {
-        HStack(spacing: 44) {
+        HStack(spacing: 40) {
             Button {
-                transportHapticTrigger += 1
+                PlayerHaptics.shared.triggerSeekFeedback()
+                prevBounceTrigger += 1
                 audioEngine.previous()
             } label: {
                 Image(systemName: "backward.fill")
                     .font(.system(size: 28, weight: .semibold))
                     .foregroundStyle(snapshot.queue.isEmpty ? Color.white.opacity(0.35) : Color.white)
-                    .frame(width: 48, height: 48)
+                    .symbolEffect(.bounce, value: prevBounceTrigger)
+                    .frame(width: 52, height: 52)
             }
-            .buttonStyle(SpringControlPressStyle())
+            .buttonStyle(SpringControlPressStyle(showsPressHalo: true))
             .disabled(snapshot.queue.isEmpty)
 
             Button {
-                transportHapticTrigger += 1
-                audioEngine.togglePlayPause()
+                PlayerHaptics.shared.triggerSeekFeedback()
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                    audioEngine.togglePlayPause()
+                }
             } label: {
                 if snapshot.status.isBusyLoading {
                     ProgressView()
                         .tint(Color.white)
-                        .frame(width: 60, height: 60)
+                        .frame(width: 64, height: 64)
                 } else {
                     Image(systemName: snapshot.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 40, weight: .bold))
                         .foregroundStyle((snapshot.currentTrack == nil && snapshot.queue.isEmpty) ? Color.white.opacity(0.35) : Color.white)
-                        .frame(width: 60, height: 60)
+                        .contentTransition(.symbolEffect(.replace.offUp.byLayer))
+                        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: snapshot.isPlaying)
+                        .frame(width: 64, height: 64)
                 }
             }
-            .buttonStyle(SpringControlPressStyle())
+            .buttonStyle(SpringControlPressStyle(showsPressHalo: true))
             .disabled(snapshot.currentTrack == nil && snapshot.queue.isEmpty)
 
             Button {
-                transportHapticTrigger += 1
+                PlayerHaptics.shared.triggerSeekFeedback()
+                nextBounceTrigger += 1
                 audioEngine.next()
             } label: {
                 Image(systemName: "forward.fill")
                     .font(.system(size: 28, weight: .semibold))
                     .foregroundStyle(snapshot.queue.isEmpty ? Color.white.opacity(0.35) : Color.white)
-                    .frame(width: 48, height: 48)
+                    .symbolEffect(.bounce, value: nextBounceTrigger)
+                    .frame(width: 52, height: 52)
             }
-            .buttonStyle(SpringControlPressStyle())
+            .buttonStyle(SpringControlPressStyle(showsPressHalo: true))
             .disabled(snapshot.queue.isEmpty)
         }
-        .sensoryFeedback(.impact(weight: .medium), trigger: transportHapticTrigger)
     }
 
     private var volumeSection: some View {
@@ -778,12 +754,13 @@ struct FullScreenPlayerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
-                transportHapticTrigger += 1
+                PlayerHaptics.shared.triggerSeekFeedback()
                 audioEngine.togglePlayPause()
             } label: {
                 Image(systemName: snapshot.isPlaying ? "pause.fill" : "play.fill")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Color.white)
+                    .contentTransition(.symbolEffect(.replace.offUp.byLayer))
                     .frame(width: 36, height: 36)
                     .background(Color.white.opacity(0.14))
                     .clipShape(Circle())
@@ -819,10 +796,10 @@ struct FullScreenPlayerView: View {
     private func modeToggleButton(mode: PlayerDisplayMode, icon: String, label: String) -> some View {
         let isActive = displayMode == mode
         return Button {
+            PlayerHaptics.shared.triggerControlFeedback()
             modeHapticTrigger += 1
-            withAnimation(.spring(response: 0.44, dampingFraction: 0.85)) {
-                displayMode = (displayMode == mode) ? .nowPlaying : mode
-            }
+            let next: PlayerDisplayMode = (displayMode == mode) ? .nowPlaying : mode
+            switchDisplayMode(to: next)
         } label: {
             ZStack {
                 if isActive {
@@ -854,6 +831,99 @@ struct FullScreenPlayerView: View {
             return "shuffle"
         }
     }
+}
+
+/// Isolated `@Observable` progress deck view so `0.25s` playback time ticks ONLY redraw
+/// the progress bar & timestamps without re-evaluating `FullScreenPlayerView`.
+private struct PlayerProgressDeckView: View {
+    var timeStore: PlaybackTimeStore
+    let snapshot: PlaybackSnapshot
+    let isTrialStream: Bool
+    let qualityBadgeLabel: String?
+    let onScrubbingChanged: (Bool) -> Void
+    let onSeekCommitted: (TimeInterval) -> Void
+
+    @State private var isDraggingSlider = false
+    @State private var dragPreviewTime: TimeInterval = 0
+    @State private var pendingSeekLockUntil: Date? = nil
+    @State private var lockedTargetTime: TimeInterval = 0
+
+    private var displayedTime: TimeInterval {
+        if isDraggingSlider {
+            return dragPreviewTime
+        }
+        if let lockUntil = pendingSeekLockUntil, Date() < lockUntil {
+            return lockedTargetTime
+        }
+        return timeStore.currentTime
+    }
+
+    private var totalDuration: TimeInterval {
+        let storeDur = timeStore.duration
+        let snapDur = snapshot.duration
+        let trackDur = snapshot.currentTrack?.duration ?? 0
+        return max(1, storeDur > 0 ? storeDur : (snapDur > 0 ? snapDur : trackDur))
+    }
+
+    private var progressFraction: Double {
+        guard totalDuration > 0 else { return 0 }
+        return min(max(0, displayedTime / totalDuration), 1)
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            FlatCapsuleSlider(
+                progress: progressFraction,
+                isEnabled: snapshot.currentTrack != nil,
+                onEditingChanged: { editing in
+                    onScrubbingChanged(editing)
+                    if editing {
+                        if !isDraggingSlider {
+                            dragPreviewTime = displayedTime
+                            isDraggingSlider = true
+                        }
+                    } else if isDraggingSlider {
+                        isDraggingSlider = false
+                        let target = min(max(0, dragPreviewTime), totalDuration)
+                        lockedTargetTime = target
+                        pendingSeekLockUntil = Date().addingTimeInterval(0.45)
+                        onSeekCommitted(target)
+                    }
+                },
+                onValueChanged: { ratio in
+                    dragPreviewTime = ratio * totalDuration
+                }
+            )
+
+            HStack(alignment: .center) {
+                Text(formatTime(displayedTime))
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.55))
+
+                Spacer()
+
+                if let qualityBadgeLabel {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(qualityBadgeLabel)
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(isTrialStream ? Color.orange : Color.white.opacity(0.84))
+                    .padding(.horizontal, 8)
+                    .frame(height: 18)
+                    .background(Color.white.opacity(0.14))
+                    .clipShape(Capsule(style: .continuous))
+                }
+
+                Spacer()
+
+                Text("-\(formatTime(max(0, totalDuration - displayedTime)))")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.55))
+            }
+        }
+    }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
@@ -863,10 +933,19 @@ struct FullScreenPlayerView: View {
 }
 
 private struct SpringControlPressStyle: ButtonStyle {
+    var showsPressHalo: Bool = false
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.88 : 1.0)
-            .animation(.spring(response: 0.30, dampingFraction: 0.72), value: configuration.isPressed)
+            .background {
+                if showsPressHalo {
+                    Circle()
+                        .fill(Color.white.opacity(configuration.isPressed ? 0.16 : 0))
+                        .scaleEffect(configuration.isPressed ? 1.0 : 0.72)
+                }
+            }
+            .scaleEffect(configuration.isPressed ? (showsPressHalo ? 0.84 : 0.88) : 1.0)
+            .animation(.spring(response: 0.28, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
 
@@ -986,9 +1065,9 @@ private struct CustomSleepTimerSheet: View {
 
 private extension View {
     @ViewBuilder
-    func clippedIfDragging(radius: CGFloat) -> some View {
-        if radius > 0.5 {
-            clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+    func clippedIfDragging(active: Bool) -> some View {
+        if active {
+            clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
         } else {
             self
         }

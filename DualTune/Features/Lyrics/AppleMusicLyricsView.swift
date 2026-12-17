@@ -1,19 +1,46 @@
 import SwiftUI
+import UIKit
 
-/// 1:1 Apple Music synced lyrics body view hosted inside `FullScreenPlayerView`.
-/// Performance-isolated: `TimelineView` runs ONLY on the active line and active breathing dots;
-/// inactive lines remain static with progressive AMLL depth blur and vertical edge feathering.
+/// Pre-warmed main-actor haptic helper ensuring zero-latency feedback on lyric & transport taps.
+@MainActor
+final class PlayerHaptics {
+    static let shared = PlayerHaptics()
+
+    private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
+
+    private init() {
+        mediumImpact.prepare()
+        lightImpact.prepare()
+    }
+
+    func triggerSeekFeedback() {
+        mediumImpact.impactOccurred(intensity: 0.9)
+        mediumImpact.prepare()
+    }
+
+    func triggerControlFeedback() {
+        lightImpact.impactOccurred(intensity: 0.85)
+        lightImpact.prepare()
+    }
+}
+
+/// 1:1 Apple Music synced lyrics view:
+/// - Light 10Hz observer updates `activeLineIndex` ONLY when the active sentence actually changes.
+/// - 60fps `TimelineView` is strictly isolated inside the single active row, reading `audioEngine.precisePlaybackTime()`.
+/// - Horizontal `24pt` padding lives inside `LazyVStack` (so glow/blur never clip against `ScrollView`/`.mask` edges).
+/// - Zero-flicker line taps with pre-warmed `UIImpactFeedbackGenerator` and `pendingSeekTarget` lock.
 struct AppleMusicLyricsView: View {
     @Bindable var coordinator: AppCoordinator
     @ObservedObject var audioEngine: StreamAudioEngine
+    var isPausedForTransition: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var clockAnchorTime: TimeInterval = 0
-    @State private var clockAnchorDate: Date = Date()
+    @State private var activeLineIndex: Int = 0
+    @State private var activeBreathingIndex: Int? = nil
     @State private var isUserScrolling: Bool = false
     @State private var scrollReturnTask: Task<Void, Never>?
-    @State private var seekHapticTrigger: Int = 0
 
     private var snapshot: PlaybackSnapshot {
         audioEngine.snapshot
@@ -27,22 +54,17 @@ struct AppleMusicLyricsView: View {
         return coordinator.activeLyricsDocument
     }
 
-    private var activeLineIndex: Int? {
-        guard let lines = document?.lines, !lines.isEmpty else { return nil }
-        let t = snapshot.currentTime
-        if let idx = lines.lastIndex(where: { t + 0.08 >= $0.startTime }) {
-            return idx
-        }
-        return 0
+    private var pollerKey: String {
+        let trackID = snapshot.currentTrack?.id ?? "none"
+        let lineCount = document?.lines.count ?? 0
+        return "\(trackID)|\(snapshot.isPlaying)|\(lineCount)|\(isPausedForTransition)"
     }
 
     private var activeLineID: Int? {
-        guard let idx = activeLineIndex,
-              let lines = document?.lines,
-              lines.indices.contains(idx) else {
+        guard let lines = document?.lines, lines.indices.contains(activeLineIndex) else {
             return nil
         }
-        return lines[idx].id
+        return lines[activeLineIndex].id
     }
 
     var body: some View {
@@ -65,21 +87,70 @@ struct AppleMusicLyricsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            syncClockAnchor()
-        }
-        .onChange(of: snapshot.currentTime) { _, _ in
-            syncClockAnchor()
-        }
-        .onChange(of: snapshot.isPlaying) { _, _ in
-            syncClockAnchor()
+        .task(id: pollerKey) {
+            syncActivePositions()
+            guard snapshot.isPlaying,
+                  !isPausedForTransition,
+                  let lines = document?.lines,
+                  !lines.isEmpty else {
+                return
+            }
+
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { break }
+                syncActivePositions()
+            }
         }
         .onDisappear {
             scrollReturnTask?.cancel()
         }
     }
 
-    // MARK: - Synced Lyrics Scroll Stage
+    // MARK: - 10Hz Lightweight Line Sync
+
+    private func syncActivePositions() {
+        guard let lines = document?.lines, !lines.isEmpty else {
+            if activeLineIndex != 0 { activeLineIndex = 0 }
+            if activeBreathingIndex != nil { activeBreathingIndex = nil }
+            return
+        }
+
+        let liveTime = audioEngine.precisePlaybackTime()
+        let nextLine = computeActiveLineIndex(in: lines, at: liveTime)
+        let nextBreathing = computeActiveBreathingIndex(in: lines, at: liveTime)
+
+        if nextLine != activeLineIndex {
+            activeLineIndex = nextLine
+        }
+        if nextBreathing != activeBreathingIndex {
+            activeBreathingIndex = nextBreathing
+        }
+    }
+
+    private func computeActiveLineIndex(in lines: [TimedLyricLine], at t: TimeInterval) -> Int {
+        if let idx = lines.lastIndex(where: { t + 0.05 >= $0.startTime }) {
+            return idx
+        }
+        return 0
+    }
+
+    private func computeActiveBreathingIndex(in lines: [TimedLyricLine], at t: TimeInterval) -> Int? {
+        if let first = lines.first, first.startTime >= 3.5, t < first.startTime - 0.35 {
+            return -1
+        }
+        for idx in 1..<lines.count {
+            let prev = lines[idx - 1]
+            let current = lines[idx]
+            let gap = current.startTime - prev.endTime
+            if gap >= 3.5, t >= prev.endTime, t < current.startTime - 0.35 {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Synced Lyrics Scroll Stage (Full-Bleed ScrollView + Inner 24pt Padding)
 
     private func lyricsScrollBody(document: ParsedLyricsDocument) -> some View {
         ScrollViewReader { proxy in
@@ -87,51 +158,39 @@ struct AppleMusicLyricsView: View {
                 LazyVStack(alignment: .leading, spacing: 28) {
                     Color.clear.frame(height: 36)
 
-                    // Intro 3-dot breathing indicator when lead-in exceeds 3.5s
-                    if let first = document.lines.first,
-                       first.startTime >= 3.5,
-                       snapshot.currentTime < first.startTime - 0.35 {
+                    if activeBreathingIndex == -1, let first = document.lines.first {
                         IntroBreathingDotsView(
-                            anchorTime: clockAnchorTime,
-                            anchorDate: clockAnchorDate,
-                            isPlaying: snapshot.isPlaying,
+                            audioEngine: audioEngine,
+                            isPaused: !snapshot.isPlaying || isPausedForTransition,
                             gapStart: 0,
                             gapEnd: first.startTime - 0.25
                         )
-                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                        .transition(.scale(scale: 0.72).combined(with: .opacity))
                     }
 
                     ForEach(Array(document.lines.enumerated()), id: \.element.id) { index, line in
-                        let currentActive = activeLineIndex ?? 0
-                        let isBeforeFirstStart = (document.lines.first?.startTime ?? 0) >= 3.5
-                            && snapshot.currentTime < ((document.lines.first?.startTime ?? 0) - 0.35)
-                        let isActive = !isBeforeFirstStart && index == currentActive
-                        let distance = isBeforeFirstStart ? (index + 1) : abs(index - currentActive)
+                        let isBeforeFirst = (activeBreathingIndex == -1)
+                        let isActive = !isBeforeFirst && index == activeLineIndex
+                        let distance = isBeforeFirst ? (index + 1) : abs(index - activeLineIndex)
 
-                        // Long interlude 3-dot breathing indicator (>3.5s instrumental gap before this line)
-                        if index > 0 {
+                        if index > 0 && activeBreathingIndex == index {
                             let prev = document.lines[index - 1]
-                            let gap = line.startTime - prev.endTime
-                            if gap >= 3.5,
-                               snapshot.currentTime >= prev.endTime,
-                               snapshot.currentTime < line.startTime - 0.35 {
-                                IntroBreathingDotsView(
-                                    anchorTime: clockAnchorTime,
-                                    anchorDate: clockAnchorDate,
-                                    isPlaying: snapshot.isPlaying,
-                                    gapStart: prev.endTime,
-                                    gapEnd: line.startTime - 0.25
-                                )
-                                .transition(.scale(scale: 0.7).combined(with: .opacity))
-                            }
+                            IntroBreathingDotsView(
+                                audioEngine: audioEngine,
+                                isPaused: !snapshot.isPlaying || isPausedForTransition,
+                                gapStart: prev.endTime,
+                                gapEnd: line.startTime - 0.25
+                            )
+                            .transition(.scale(scale: 0.72).combined(with: .opacity))
                         }
 
-                        lyricRow(line: line, isActive: isActive, distance: distance)
+                        lyricRow(line: line, index: index, isActive: isActive, distance: distance, proxy: proxy)
                             .id(line.id)
                     }
 
                     Color.clear.frame(height: 110)
                 }
+                .padding(.horizontal, 24)
             }
             .mask(
                 LinearGradient(
@@ -148,10 +207,15 @@ struct AppleMusicLyricsView: View {
             .onScrollPhaseChange { _, newPhase in
                 handleScrollPhaseChange(newPhase, proxy: proxy)
             }
-            .onChange(of: activeLineID) { _, newID in
-                guard !isUserScrolling, let newID else { return }
+            .onChange(of: activeLineIndex) { _, newIndex in
+                guard !isUserScrolling,
+                      let lines = document.lines as [TimedLyricLine]?,
+                      lines.indices.contains(newIndex) else {
+                    return
+                }
+                let targetID = lines[newIndex].id
                 withAnimation(.spring(response: 0.50, dampingFraction: 0.84)) {
-                    proxy.scrollTo(newID, anchor: .center)
+                    proxy.scrollTo(targetID, anchor: .center)
                 }
             }
             .onAppear {
@@ -160,18 +224,23 @@ struct AppleMusicLyricsView: View {
                 }
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: seekHapticTrigger)
     }
 
     @ViewBuilder
-    private func lyricRow(line: TimedLyricLine, isActive: Bool, distance: Int) -> some View {
+    private func lyricRow(
+        line: TimedLyricLine,
+        index: Int,
+        isActive: Bool,
+        distance: Int,
+        proxy: ScrollViewProxy
+    ) -> some View {
         let blurAmount: CGFloat = {
             if isActive || isUserScrolling || reduceMotion { return 0 }
             switch distance {
             case 0: return 0
-            case 1: return 1.5
-            case 2: return 3.0
-            default: return 4.5
+            case 1: return 1.0
+            case 2: return 2.0
+            default: return 3.0
             }
         }()
 
@@ -185,44 +254,47 @@ struct AppleMusicLyricsView: View {
             }
         }()
 
-        let scale: CGFloat = isActive ? 1.0 : max(0.92, 0.965 - CGFloat(distance) * 0.008)
+        let scale: CGFloat = isActive ? 1.0 : max(0.93, 0.965 - CGFloat(distance) * 0.008)
 
         Button {
-            seekHapticTrigger += 1
+            PlayerHaptics.shared.triggerSeekFeedback()
             scrollReturnTask?.cancel()
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
-                isUserScrolling = false
-            }
-            clockAnchorTime = line.startTime
-            clockAnchorDate = Date()
-            Task {
-                await coordinator.seek(to: line.startTime)
+            isUserScrolling = false
+            activeBreathingIndex = nil
+            activeLineIndex = index
+            audioEngine.seek(to: line.startTime)
+            withAnimation(.spring(response: 0.46, dampingFraction: 0.84)) {
+                proxy.scrollTo(line.id, anchor: .center)
             }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                if isActive {
-                    // Performance isolation: ONLY the active lyric line drives a 60fps TimelineView.
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !snapshot.isPlaying)) { context in
-                        let elapsed = snapshot.isPlaying ? max(0, context.date.timeIntervalSince(clockAnchorDate)) : 0
-                        let liveTime = clockAnchorTime + elapsed
-                        WordTimedKaraokeLineView(
-                            line: line,
-                            time: liveTime,
-                            configuration: KaraokeConfiguration(
-                                dimColor: .white.opacity(0.38),
-                                litColor: .white,
-                                glowColor: .white,
-                                bounceHeight: 1.2,
-                                bounceScale: 0.010
+                Group {
+                    if isActive {
+                        // Performance isolation: 60fps TimelineView wraps ONLY the single active row
+                        // and reads AVPlayer's live hardware clock directly.
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !snapshot.isPlaying || isPausedForTransition)) { _ in
+                            let liveTime = audioEngine.precisePlaybackTime()
+                            WordTimedKaraokeLineView(
+                                line: line,
+                                time: liveTime,
+                                configuration: KaraokeConfiguration(
+                                    dimColor: .white.opacity(0.38),
+                                    litColor: .white,
+                                    glowColor: .white,
+                                    bounceHeight: 1.2,
+                                    bounceScale: 0.010
+                                )
                             )
-                        )
+                        }
+                    } else {
+                        Text(line.text)
+                            .font(.system(size: 29, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(textOpacity))
+                            .multilineTextAlignment(.leading)
                     }
-                } else {
-                    Text(line.text)
-                        .font(.system(size: 29, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(textOpacity))
-                        .multilineTextAlignment(.leading)
                 }
+                // Suppress SwiftUI's default cross-fade flash when swapping active/inactive branch.
+                .transaction { $0.animation = nil }
 
                 if coordinator.showLyricTranslation,
                    let translation = line.translation,
@@ -236,23 +308,21 @@ struct AppleMusicLyricsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .scaleEffect(scale, anchor: .leading)
             .blur(radius: blurAmount)
-            .animation(.spring(response: 0.50, dampingFraction: 0.84), value: isActive)
-            .animation(.spring(response: 0.36, dampingFraction: 0.85), value: isUserScrolling)
+            .animation(.spring(response: 0.44, dampingFraction: 0.85), value: isActive)
+            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: isUserScrolling)
             .contentShape(Rectangle())
         }
         .buttonStyle(LyricLinePressStyle())
     }
 
-    // MARK: - Scroll & Clock Helpers
+    // MARK: - Scroll Handling
 
     private func handleScrollPhaseChange(_ phase: ScrollPhase, proxy: ScrollViewProxy) {
         switch phase {
         case .tracking, .interacting, .decelerating:
             scrollReturnTask?.cancel()
             if !isUserScrolling {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                    isUserScrolling = true
-                }
+                isUserScrolling = true
             }
         case .idle:
             scrollReturnTask?.cancel()
@@ -260,7 +330,7 @@ struct AppleMusicLyricsView: View {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    withAnimation(.spring(response: 0.52, dampingFraction: 0.84)) {
+                    withAnimation(.spring(response: 0.50, dampingFraction: 0.84)) {
                         isUserScrolling = false
                         if let activeLineID {
                             proxy.scrollTo(activeLineID, anchor: .center)
@@ -273,11 +343,6 @@ struct AppleMusicLyricsView: View {
         @unknown default:
             break
         }
-    }
-
-    private func syncClockAnchor() {
-        clockAnchorTime = snapshot.currentTime
-        clockAnchorDate = Date()
     }
 
     // MARK: - Boundary States
@@ -355,16 +420,14 @@ struct AppleMusicLyricsView: View {
 
 /// Three circular breathing dots displayed during long (>3.5s) intro or interlude gaps.
 private struct IntroBreathingDotsView: View {
-    let anchorTime: TimeInterval
-    let anchorDate: Date
-    let isPlaying: Bool
+    @ObservedObject var audioEngine: StreamAudioEngine
+    let isPaused: Bool
     let gapStart: TimeInterval
     let gapEnd: TimeInterval
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { context in
-            let elapsed = isPlaying ? max(0, context.date.timeIntervalSince(anchorDate)) : 0
-            let liveTime = anchorTime + elapsed
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { _ in
+            let liveTime = audioEngine.precisePlaybackTime()
             let span = max(gapEnd - gapStart, 0.5)
             let progress = min(max(0, (liveTime - gapStart) / span), 1.0)
             let breath = 0.5 + 0.5 * sin(liveTime * 3.0)
@@ -391,6 +454,6 @@ private struct LyricLinePressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.975 : 1.0, anchor: .leading)
-            .animation(.spring(response: 0.28, dampingFraction: 0.72), value: configuration.isPressed)
+            .animation(.spring(response: 0.26, dampingFraction: 0.74), value: configuration.isPressed)
     }
 }

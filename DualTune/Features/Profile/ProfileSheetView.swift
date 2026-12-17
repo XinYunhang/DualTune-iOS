@@ -17,6 +17,7 @@ struct ProfileSheetView: View {
     @State private var qrSheetTarget: ProfilePlatformSheetTarget?
     @State private var cookieSheetTarget: ProfilePlatformSheetTarget?
     @State private var isDeveloperToolsExpanded: Bool = false
+    @State private var audioCacheSizeText: String = ""
     @State private var devHapticTrigger: Int = 0
 
     var body: some View {
@@ -97,6 +98,24 @@ struct ProfileSheetView: View {
                             Label("播放测试流（公开音频）", systemImage: "waveform.badge.magnifyingglass")
                         }
                         .sensoryFeedback(.impact(weight: .light), trigger: devHapticTrigger)
+
+                        Button {
+                            devHapticTrigger += 1
+                            coordinator.clearAudioFileCache()
+                            audioCacheSizeText = coordinator.audioCacheSizeDescription()
+                        } label: {
+                            HStack {
+                                Label("清理无损音频缓存", systemImage: "trash")
+                                Spacer()
+                                Text(audioCacheSizeText)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+                        .sensoryFeedback(.impact(weight: .light), trigger: devHapticTrigger)
+                    }
+                    .onAppear {
+                        audioCacheSizeText = coordinator.audioCacheSizeDescription()
                     }
                 } footer: {
                     Text("DualTune · 纯客户端直连双源播放器")

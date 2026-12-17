@@ -5,7 +5,6 @@ import UIKit
 /// and `1orgar/amr-client-ios` (`AmbientBackdropView` Reduce Motion handling).
 struct FluidArtworkBackgroundView: View {
     let artworkURL: URL?
-    var isPaused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -20,7 +19,7 @@ struct FluidArtworkBackgroundView: View {
     ]
 
     private var isBackgroundSuspended: Bool {
-        reduceMotion || isPaused || scenePhase != .active
+        reduceMotion || scenePhase != .active
     }
 
     var body: some View {

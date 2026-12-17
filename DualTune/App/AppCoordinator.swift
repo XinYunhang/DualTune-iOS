@@ -273,6 +273,7 @@ public final class AppCoordinator {
         let qualityStorage = qualityBox
         let fixtureResolver = AudioTestFixtures.makePublicTestResolver()
         audioEngine.configureQualityKeyProvider { qualityStorage.get().rawValue }
+        audioEngine.configurePreferredQualityProvider { qualityStorage.get() }
         audioEngine.configureStreamResolver { track in
             if track.rawId.hasPrefix("fixture-") {
                 return try await fixtureResolver(track)
@@ -444,6 +445,15 @@ public final class AppCoordinator {
         if let session = audioEngine.currentSessionSnapshot() {
             cacheStore.savePlaybackSession(session)
         }
+    }
+
+    public func audioCacheSizeDescription() -> String {
+        AudioFileCacheManager.shared.formattedCacheSize()
+    }
+
+    public func clearAudioFileCache() {
+        AudioFileCacheManager.shared.clearAllCache()
+        showToast("已清理本地无损音频缓存")
     }
 
     public func isFavorite(_ track: Track) -> Bool {

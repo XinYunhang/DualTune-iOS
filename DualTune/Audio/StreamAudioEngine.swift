@@ -153,15 +153,15 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private let logger: AppLogger
     private let nowPlayingController: NowPlayingController
     private let prefetcher: StreamPrefetcher
+    private let audioFileCache: AudioFileCacheManager
     private let resourceBox = EngineResourceBox()
 
     private var streamResolver: StreamURLResolver?
     private var qualityKeyProvider: () -> String = { "autoHighest" }
+    private var preferredQualityProvider: () -> PreferredAudioQuality = { .autoHighest }
     private var playbackGeneration: UInt64 = 0
     private var pendingSeekTarget: TimeInterval? = nil
     private var seekGeneration: UInt64 = 0
-    private var isSeekInFlight: Bool = false
-    private var shouldResumeAfterSeek: Bool = false
     private var seekStartUptime: TimeInterval = 0
     private var timeObserverToken: Any?
     private var lastCheckpointSaveUptime: TimeInterval = 0
@@ -173,7 +173,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
     public init(
         logger: AppLogger = .shared,
-        nowPlayingController: NowPlayingController? = nil
+        nowPlayingController: NowPlayingController? = nil,
+        audioFileCache: AudioFileCacheManager = .shared
     ) {
         self.logger = logger
         self.player = AVPlayer()
@@ -181,6 +182,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         self.player.volume = Self.normalPlaybackVolume
         self.nowPlayingController = nowPlayingController ?? NowPlayingController(logger: logger)
         self.prefetcher = StreamPrefetcher(logger: logger)
+        self.audioFileCache = audioFileCache
 
         self.nowPlayingController.attach(to: self)
         configureAudioSession()
@@ -213,6 +215,10 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         self.qualityKeyProvider = provider
     }
 
+    public func configurePreferredQualityProvider(_ provider: @escaping () -> PreferredAudioQuality) {
+        self.preferredQualityProvider = provider
+    }
+
     public func invalidatePrefetchCache() {
         prefetcher.invalidateAll()
     }
@@ -239,8 +245,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
         prefetcher.invalidateAll()
-        isSeekInFlight = false
-        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -481,8 +485,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
         prefetcher.invalidateAll()
-        isSeekInFlight = false
-        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -525,8 +527,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     public func pause() {
-        isSeekInFlight = false
-        shouldResumeAfterSeek = false
         player.pause()
         isActivelyPlayingAudio = false
         wasPlayingBeforeInterruption = false
@@ -595,8 +595,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     public func stop() {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
-        isSeekInFlight = false
-        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -675,25 +673,70 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         let targetCMTime = CMTime(seconds: clamped, preferredTimescale: 600)
         let seekTolerance = CMTime(seconds: 0.03, preferredTimescale: 600)
 
-        if !isSeekInFlight {
-            let isBufferingNow: Bool = {
-                if case .buffering = snapshot.status { return true }
-                return false
-            }()
-            shouldResumeAfterSeek = snapshot.isPlaying || player.timeControlStatus == .playing || isBufferingNow
+        // If a background lossless download finished while this track was streaming remotely,
+        // seamlessly switch to the local file asset for 0ms frame-accurate seeking.
+        if let currentTrack = snapshot.currentTrack,
+           let currentStream = snapshot.currentStream,
+           !currentStream.url.isFileURL,
+           let ext = currentStream.fileExtension,
+           ext.lowercased() == "flac" || currentStream.quality == .lossless || currentStream.quality == .hiRes,
+           let localURL = audioFileCache.cachedFileURL(
+               forTrackID: currentTrack.id,
+               quality: currentStream.quality,
+               fileExtension: ext
+           ) {
+            let wasPlaying = snapshot.isPlaying || isActivelyPlayingAudio
+            resourceBox.replaceSeekTimeoutTask(nil)
+            clearCurrentPlayerItem()
+
+            let localStream = PlayableStream(
+                trackID: currentTrack.id,
+                platform: currentStream.platform,
+                url: localURL,
+                quality: currentStream.quality,
+                isTrial: currentStream.isTrial,
+                bitrateKbps: currentStream.bitrateKbps,
+                fileExtension: currentStream.fileExtension,
+                contentLengthBytes: currentStream.contentLengthBytes,
+                expiresAt: nil,
+                requestHeaders: [:]
+            )
+            let localAsset = AVURLAsset(
+                url: localURL,
+                options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+            )
+            pendingSeekTarget = nil
+            seekGeneration &+= 1
+            timeStore.currentTime = clamped
+
+            logger.info(
+                category: .audio,
+                "Upgraded active FLAC stream to local audio cache on seek",
+                metadata: [
+                    "trackId": currentTrack.id,
+                    "targetSec": String(format: "%.2f", clamped)
+                ]
+            )
+
+            beginAssetPlayback(
+                track: currentTrack,
+                stream: localStream,
+                prebuiltAsset: localAsset,
+                expectedGeneration: playbackGeneration,
+                resumeTime: clamped,
+                autoPlay: wasPlaying
+            )
+            onSeekPerformed?(clamped, wasPlaying)
+            persistSessionCheckpoint(force: true)
+            return
         }
-        isSeekInFlight = true
+
         seekStartUptime = ProcessInfo.processInfo.systemUptime
-
-        // Pause audio pipeline while seek is settling so rapid consecutive lyric taps never creep forward.
-        player.pause()
-        isActivelyPlayingAudio = false
-
         pendingSeekTarget = clamped
         seekGeneration &+= 1
         let expectedSeekGen = seekGeneration
         timeStore.currentTime = clamped
-        onSeekPerformed?(clamped, false)
+        onSeekPerformed?(clamped, isActivelyPlayingAudio)
 
         // Safety timeout: never leave `pendingSeekTarget` locked indefinitely if rapid seek cancels or CDN stalls.
         let timeoutTask = Task { [weak self] in
@@ -704,13 +747,10 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                       self.seekGeneration == expectedSeekGen,
                       self.pendingSeekTarget != nil else { return }
                 let seekDurationMs = Int(((ProcessInfo.processInfo.systemUptime - self.seekStartUptime) * 1000).rounded())
-                self.isSeekInFlight = false
                 self.pendingSeekTarget = nil
                 let live = CMTimeGetSeconds(self.player.currentTime())
                 let actualSec = (live.isFinite && live >= 0) ? live : clamped
                 self.timeStore.currentTime = actualSec
-                let resumeAfterTimeout = self.shouldResumeAfterSeek
-                self.shouldResumeAfterSeek = false
                 self.logger.warn(
                     category: .audio,
                     "Seek completion timeout (1.5s); auto-unlocked pendingSeekTarget",
@@ -721,10 +761,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                         "seekGen": "\(expectedSeekGen)"
                     ]
                 )
-                self.onSeekPerformed?(actualSec, false)
-                if resumeAfterTimeout {
-                    self.player.play()
-                }
+                self.onSeekPerformed?(actualSec, self.isActivelyPlayingAudio)
             }
         }
         resourceBox.replaceSeekTimeoutTask(timeoutTask)
@@ -733,7 +770,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             Task { @MainActor [weak self] in
                 guard let self, self.seekGeneration == expectedSeekGen else { return }
                 self.resourceBox.replaceSeekTimeoutTask(nil)
-                self.isSeekInFlight = false
                 self.pendingSeekTarget = nil
 
                 let seekDurationMs = Int(((ProcessInfo.processInfo.systemUptime - self.seekStartUptime) * 1000).rounded())
@@ -741,8 +777,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 let settledTime = (live.isFinite && live >= 0) ? live : clamped
                 self.timeStore.currentTime = settledTime
                 self.persistSessionCheckpoint(force: true)
-                let resumePlayback = self.shouldResumeAfterSeek
-                self.shouldResumeAfterSeek = false
 
                 self.logger.info(
                     category: .audio,
@@ -756,10 +790,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                     ]
                 )
 
-                self.onSeekPerformed?(settledTime, false)
-                if resumePlayback {
-                    self.player.play()
-                }
+                self.onSeekPerformed?(settledTime, self.isActivelyPlayingAudio)
 
                 let syncedSnapshot = PlaybackSnapshot(
                     status: self.snapshot.status,
@@ -865,8 +896,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     ) {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
-        isSeekInFlight = false
-        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -896,6 +925,46 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         }
         persistSessionCheckpoint(force: true)
 
+        // Check local binary audio cache first for instant playback & frame-accurate seeking.
+        if !track.rawId.hasPrefix("fixture-"),
+           let cachedHit = audioFileCache.cachedFileURL(
+               forTrackID: track.id,
+               preferredQuality: preferredQualityProvider()
+           ) {
+            let localStream = PlayableStream(
+                trackID: track.id,
+                platform: track.platform,
+                url: cachedHit.url,
+                quality: cachedHit.quality,
+                isTrial: false,
+                bitrateKbps: nil,
+                fileExtension: cachedHit.fileExtension,
+                requestHeaders: [:]
+            )
+            let localAsset = AVURLAsset(
+                url: cachedHit.url,
+                options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+            )
+            logger.info(
+                category: .audio,
+                "Playing from local audio cache",
+                metadata: [
+                    "trackId": track.id,
+                    "fileName": cachedHit.url.lastPathComponent,
+                    "quality": cachedHit.quality.displayLabel
+                ]
+            )
+            beginAssetPlayback(
+                track: track,
+                stream: localStream,
+                prebuiltAsset: localAsset,
+                expectedGeneration: expectedGeneration,
+                resumeTime: resumeTime,
+                autoPlay: autoPlay
+            )
+            return
+        }
+
         guard let resolver = streamResolver else {
             let error = PlaybackError.streamUnavailable(
                 trackID: track.id,
@@ -918,7 +987,10 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                     resolver: resolver,
                     assetBuilder: { [weak self] stream in
                         guard let self else {
-                            return AVURLAsset(url: stream.url)
+                            return AVURLAsset(
+                                url: stream.url,
+                                options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+                            )
                         }
                         return self.makeURLAsset(for: stream)
                     }
@@ -1003,10 +1075,12 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             )
         }
 
-        if resumeTime > 0.3 {
+        if resumeTime > 0.05 {
             let targetCMTime = CMTime(seconds: resumeTime, preferredTimescale: 600)
-            let seekTolerance = CMTime(seconds: 0.15, preferredTimescale: 600)
-            player.seek(to: targetCMTime, toleranceBefore: seekTolerance, toleranceAfter: seekTolerance)
+            let tolerance = stream.url.isFileURL
+                ? CMTime.zero
+                : CMTime(seconds: 0.03, preferredTimescale: 600)
+            player.seek(to: targetCMTime, toleranceBefore: tolerance, toleranceAfter: tolerance)
         }
 
         if autoPlay {
@@ -1017,11 +1091,18 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         nowPlayingController.update(with: snapshot, force: true)
     }
 
-    /// Creates an `AVURLAsset` and injects CDN anti-hotlinking headers (`User-Agent`, `Referer`, etc.).
+    /// Creates an `AVURLAsset` with `AVURLAssetPreferPreciseDurationAndTimingKey` enabled and injects
+    /// CDN anti-hotlinking headers (`User-Agent`, `Referer`, etc.) for remote streams.
     private func makeURLAsset(for stream: PlayableStream) -> AVURLAsset {
-        var options: [String: Any] = [:]
-        if !stream.requestHeaders.isEmpty {
+        var options: [String: Any] = [
+            AVURLAssetPreferPreciseDurationAndTimingKey: true
+        ]
+        if !stream.url.isFileURL && !stream.requestHeaders.isEmpty {
             options[Self.httpHeaderFieldsKey] = stream.requestHeaders
+        }
+
+        if stream.url.isFileURL {
+            return AVURLAsset(url: stream.url, options: options)
         }
 
         var metadata: [String: String] = [
@@ -1053,7 +1134,7 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             metadata: metadata
         )
 
-        return AVURLAsset(url: stream.url, options: options.isEmpty ? nil : options)
+        return AVURLAsset(url: stream.url, options: options)
     }
 
     private func isSensitiveHeaderName(_ key: String) -> Bool {
@@ -1450,13 +1531,14 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                     "outputLatencyMs": "\(latencyMs)"
                 ]
             )
+            if let activeStream = snapshot.currentStream, !activeStream.url.isFileURL {
+                audioFileCache.enqueueBackgroundCacheIfNeeded(track: track, stream: activeStream)
+            }
             scheduleNextTrackPrefetchIfEligible()
         }
 
         if case .failed = snapshot.status { return }
         if case .resolvingStream = snapshot.status { return }
-        // Ignore transient `.paused` updates emitted internally while `seek(to:)` freezes audio playback.
-        if isSeekInFlight && status == .paused { return }
 
         let nextStatus: PlaybackStatus
         switch status {
@@ -1644,8 +1726,6 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     private func failPlayback(track: Track, error: PlaybackError) {
-        isSeekInFlight = false
-        shouldResumeAfterSeek = false
         player.pause()
         isActivelyPlayingAudio = false
         updateSnapshot { state in
@@ -1705,7 +1785,10 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
             resolver: resolver,
             assetBuilder: { [weak self] stream in
                 guard let self else {
-                    return AVURLAsset(url: stream.url)
+                    return AVURLAsset(
+                        url: stream.url,
+                        options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+                    )
                 }
                 return self.makeURLAsset(for: stream)
             }

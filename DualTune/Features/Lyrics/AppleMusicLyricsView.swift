@@ -1,45 +1,20 @@
 import SwiftUI
-import UIKit
-
-/// Pre-warmed main-actor haptic helper ensuring zero-latency feedback on lyric & transport taps.
-@MainActor
-final class PlayerHaptics {
-    static let shared = PlayerHaptics()
-
-    private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
-    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
-
-    private init() {
-        mediumImpact.prepare()
-        lightImpact.prepare()
-    }
-
-    func triggerSeekFeedback() {
-        mediumImpact.impactOccurred(intensity: 0.9)
-        mediumImpact.prepare()
-    }
-
-    func triggerControlFeedback() {
-        lightImpact.impactOccurred(intensity: 0.85)
-        lightImpact.prepare()
-    }
-}
 
 /// 1:1 Apple Music synced lyrics view, strictly decoupled from `StreamAudioEngine`:
 /// - Reads ONLY `LyricsSyncEngine` (`activeLineIndex`, `activeBreathingIndex`, `isClockRunning`, `clockRevision`)
 ///   so buffering, volume, or queue changes never trigger full lyric tree diffs.
-/// - 60fps `TimelineView` runs inside ONLY the single active row with zero per-frame CPU shadow blurs;
-///   soft glow comes from a static, once-rasterized `StaticLyricGlowBackdrop` inside the 24pt horizontal margin.
+/// - Pure alpha `.mask` feathering keeps `FluidArtworkBackgroundView` 100% seamless without dark edge bands.
+/// - Horizontal `24pt` inner margin on `LazyVStack` ensures left-edge lyric glow never clips.
 struct AppleMusicLyricsView: View {
     @Bindable var coordinator: AppCoordinator
     let lyricsSync: LyricsSyncEngine
     let currentTrack: Track?
-    var isPausedForTransition: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isUserScrolling: Bool = false
     @State private var scrollReturnTask: Task<Void, Never>?
+    @State private var seekHapticTrigger: Int = 0
 
     private var document: ParsedLyricsDocument? {
         guard let currentID = currentTrack?.id,
@@ -64,10 +39,6 @@ struct AppleMusicLyricsView: View {
         return lines[activeLineIndex].id
     }
 
-    private var shouldAnimateClock: Bool {
-        lyricsSync.isClockRunning && !isPausedForTransition
-    }
-
     var body: some View {
         Group {
             if coordinator.isLoadingLyrics {
@@ -88,12 +59,9 @@ struct AppleMusicLyricsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sensoryFeedback(.impact(weight: .medium), trigger: seekHapticTrigger)
         .onAppear {
-            lyricsSync.setTransitionPaused(isPausedForTransition)
             lyricsSync.setViewActive(true)
-        }
-        .onChange(of: isPausedForTransition) { _, paused in
-            lyricsSync.setTransitionPaused(paused)
         }
         .onDisappear {
             scrollReturnTask?.cancel()
@@ -101,7 +69,7 @@ struct AppleMusicLyricsView: View {
         }
     }
 
-    // MARK: - Synced Lyrics Scroll Stage (Full-Bleed ScrollView + Inner 24pt Padding)
+    // MARK: - Synced Lyrics Scroll Stage (Pure Alpha Mask + Inner 24pt Padding)
 
     private func lyricsScrollBody(document: ParsedLyricsDocument) -> some View {
         ScrollViewReader { proxy in
@@ -112,7 +80,7 @@ struct AppleMusicLyricsView: View {
                     if activeBreathingIndex == -1, let first = document.lines.first {
                         IntroBreathingDotsView(
                             lyricsSync: lyricsSync,
-                            isPaused: !shouldAnimateClock,
+                            isPaused: !lyricsSync.isClockRunning,
                             gapStart: 0,
                             gapEnd: first.startTime - 0.25
                         )
@@ -128,7 +96,7 @@ struct AppleMusicLyricsView: View {
                             let prev = document.lines[index - 1]
                             IntroBreathingDotsView(
                                 lyricsSync: lyricsSync,
-                                isPaused: !shouldAnimateClock,
+                                isPaused: !lyricsSync.isClockRunning,
                                 gapStart: prev.endTime,
                                 gapEnd: line.startTime - 0.25
                             )
@@ -164,7 +132,7 @@ struct AppleMusicLyricsView: View {
                     return
                 }
                 let targetID = document.lines[newIndex].id
-                withAnimation(.spring(response: 0.50, dampingFraction: 0.84)) {
+                withAnimation(.smooth(duration: 0.45)) {
                     proxy.scrollTo(targetID, anchor: .center)
                 }
             }
@@ -210,11 +178,11 @@ struct AppleMusicLyricsView: View {
         let scale: CGFloat = isActive ? 1.0 : max(0.93, 0.965 - CGFloat(distance) * 0.008)
 
         Button {
-            PlayerHaptics.shared.triggerSeekFeedback()
+            seekHapticTrigger += 1
             scrollReturnTask?.cancel()
             isUserScrolling = false
             lyricsSync.tapLine(line, atIndex: index)
-            withAnimation(.spring(response: 0.46, dampingFraction: 0.84)) {
+            withAnimation(.smooth(duration: 0.45)) {
                 proxy.scrollTo(line.id, anchor: .center)
             }
         } label: {
@@ -225,9 +193,7 @@ struct AppleMusicLyricsView: View {
                             StaticLyricGlowBackdrop(text: line.text)
                                 .equatable()
 
-                            // Performance isolation: 60fps TimelineView wraps ONLY the single active row's
-                            // foreground wipe (zero per-frame shadow filters).
-                            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateClock)) { _ in
+                            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !lyricsSync.isClockRunning)) { _ in
                                 let _ = lyricsSync.clockRevision
                                 let liveTime = lyricsSync.currentEffectiveTime(forLine: line)
                                 WordTimedKaraokeLineView(
@@ -250,7 +216,6 @@ struct AppleMusicLyricsView: View {
                             .multilineTextAlignment(.leading)
                     }
                 }
-                // Suppress SwiftUI's default cross-fade flash when swapping active/inactive branch.
                 .transaction { $0.animation = nil }
 
                 if coordinator.showLyricTranslation,
@@ -265,11 +230,11 @@ struct AppleMusicLyricsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .scaleEffect(scale, anchor: .leading)
             .blur(radius: blurAmount)
-            .animation(.spring(response: 0.44, dampingFraction: 0.85), value: isActive)
-            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: isUserScrolling)
+            .animation(.smooth(duration: 0.40), value: isActive)
+            .animation(.smooth(duration: 0.30), value: isUserScrolling)
             .contentShape(Rectangle())
         }
-        .buttonStyle(LyricLinePressStyle())
+        .buttonStyle(.plain)
     }
 
     // MARK: - Scroll Handling
@@ -287,7 +252,7 @@ struct AppleMusicLyricsView: View {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    withAnimation(.spring(response: 0.50, dampingFraction: 0.84)) {
+                    withAnimation(.smooth(duration: 0.45)) {
                         isUserScrolling = false
                         if let activeLineID {
                             proxy.scrollTo(activeLineID, anchor: .center)
@@ -421,13 +386,5 @@ private struct IntroBreathingDotsView: View {
             }
             .padding(.vertical, 4)
         }
-    }
-}
-
-private struct LyricLinePressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.975 : 1.0, anchor: .leading)
-            .animation(.spring(response: 0.26, dampingFraction: 0.74), value: configuration.isPressed)
     }
 }

@@ -1,64 +1,46 @@
 import SwiftUI
 
 /// Root 4-tab Apple Music-inspired shell with unified native iOS 26 Liquid Glass tab bar,
-/// adaptive bottom playback accessory, and a top-level ZStack player overlay.
-/// Avoids per-pixel drag binding on `TabView` so player pull-to-dismiss never re-samples Liquid Glass.
+/// adaptive bottom playback accessory, and system native `.fullScreenCover` + `.navigationTransition(.zoom)`.
 struct RootTabView: View {
     @Bindable var coordinator: AppCoordinator
+    @Namespace private var playerNamespace
 
     var body: some View {
-        ZStack {
-            TabView(selection: $coordinator.selectedRootTab) {
-                Tab("主页", systemImage: "house", value: RootTab.home) {
-                    HomeView(coordinator: coordinator)
-                }
-
-                Tab("探索", systemImage: "safari", value: RootTab.explore) {
-                    ExplorePlaceholderView(coordinator: coordinator)
-                }
-
-                Tab("资料库", systemImage: "rectangle.stack", value: RootTab.library) {
-                    PlaylistsView(coordinator: coordinator)
-                }
-
-                Tab("搜索", systemImage: "magnifyingglass", value: RootTab.search) {
-                    SearchPlaybackView(
-                        coordinator: coordinator,
-                        audioEngine: coordinator.audioEngine
-                    )
-                }
+        TabView(selection: $coordinator.selectedRootTab) {
+            Tab("主页", systemImage: "house", value: RootTab.home) {
+                HomeView(coordinator: coordinator)
             }
-            .tabBarMinimizeBehavior(.onScrollDown)
-            .tabViewBottomAccessory {
-                MiniPlayerBarView(audioEngine: coordinator.audioEngine) {
-                    withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.44)) {
-                        coordinator.isPresentingPlayerSheet = true
-                    }
-                }
-            }
-            .scaleEffect(coordinator.isPresentingPlayerSheet ? 0.96 : 1.0)
-            .overlay {
-                Color.black
-                    .opacity(coordinator.isPresentingPlayerSheet ? 0.26 : 0.0)
-                    .ignoresSafeArea(.all)
-                    .allowsHitTesting(false)
-            }
-            .allowsHitTesting(!coordinator.isPresentingPlayerSheet)
-            .animation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.44), value: coordinator.isPresentingPlayerSheet)
 
-            if coordinator.isPresentingPlayerSheet {
-                FullScreenPlayerView(
+            Tab("探索", systemImage: "safari", value: RootTab.explore) {
+                ExplorePlaceholderView(coordinator: coordinator)
+            }
+
+            Tab("资料库", systemImage: "rectangle.stack", value: RootTab.library) {
+                PlaylistsView(coordinator: coordinator)
+            }
+
+            Tab("搜索", systemImage: "magnifyingglass", value: RootTab.search) {
+                SearchPlaybackView(
                     coordinator: coordinator,
-                    audioEngine: coordinator.audioEngine,
-                    sleepTimer: coordinator.sleepTimer
-                ) {
-                    withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.44)) {
-                        coordinator.isPresentingPlayerSheet = false
-                    }
-                }
-                .transition(.move(edge: .bottom))
-                .zIndex(10)
+                    audioEngine: coordinator.audioEngine
+                )
             }
+        }
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory {
+            MiniPlayerBarView(audioEngine: coordinator.audioEngine) {
+                coordinator.isPresentingPlayerSheet = true
+            }
+            .matchedTransitionSource(id: "playerTransition", in: playerNamespace)
+        }
+        .fullScreenCover(isPresented: $coordinator.isPresentingPlayerSheet) {
+            FullScreenPlayerView(
+                coordinator: coordinator,
+                audioEngine: coordinator.audioEngine,
+                sleepTimer: coordinator.sleepTimer
+            )
+            .navigationTransition(.zoom(sourceID: "playerTransition", in: playerNamespace))
         }
         .sheet(isPresented: $coordinator.isPresentingProfileSheet) {
             ProfileSheetView(

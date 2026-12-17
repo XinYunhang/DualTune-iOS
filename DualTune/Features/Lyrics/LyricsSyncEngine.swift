@@ -73,7 +73,6 @@ public final class LyricsSyncEngine {
     @ObservationIgnored private var activeTrackID: String?
     @ObservationIgnored private var lyricOffset: TimeInterval = 0
     @ObservationIgnored private var isViewActive: Bool = false
-    @ObservationIgnored private var isTransitionPaused: Bool = false
     @ObservationIgnored private var optimisticLockUntilUptime: TimeInterval = 0
     @ObservationIgnored private var scheduleGeneration: UInt64 = 0
     @ObservationIgnored private let taskBox = LyricsTransitionTaskBox()
@@ -108,20 +107,6 @@ public final class LyricsSyncEngine {
             }
             recomputeActiveIndices(at: effectiveTimeLocked())
             clockRevision &+= 1
-            scheduleNextTransitionIfNeeded()
-        }
-    }
-
-    public func setTransitionPaused(_ paused: Bool) {
-        guard isTransitionPaused != paused else { return }
-        cancelScheduledTransition()
-        isTransitionPaused = paused
-
-        if !paused, isViewActive {
-            if let liveTime = engineTimeProvider?() {
-                clock.reanchor(engineTime: liveTime, isPlaying: isClockRunning, forceSnap: true)
-            }
-            recomputeActiveIndices(at: effectiveTimeLocked())
             scheduleNextTransitionIfNeeded()
         }
     }
@@ -225,9 +210,8 @@ public final class LyricsSyncEngine {
             activeLineIndex = index
         }
 
-        // Unconditionally snap clock to tapped target and hold running=false until seek settles.
-        isClockRunning = false
-        clock.reanchor(engineTime: targetAudioTime, isPlaying: false, forceSnap: true, at: now)
+        // Unconditionally snap clock to tapped target (never blocked by anti-backward slew).
+        clock.reanchor(engineTime: targetAudioTime, isPlaying: isClockRunning, forceSnap: true, at: now)
         clockRevision &+= 1
 
         seekHandler?(targetAudioTime)
@@ -317,7 +301,6 @@ public final class LyricsSyncEngine {
     private func scheduleNextTransitionIfNeeded() {
         guard isViewActive,
               isClockRunning,
-              !isTransitionPaused,
               !lines.isEmpty else {
             return
         }
@@ -343,8 +326,7 @@ public final class LyricsSyncEngine {
     private func handleScheduledBoundaryWakeup(expectedGeneration: UInt64) {
         guard expectedGeneration == scheduleGeneration,
               isViewActive,
-              isClockRunning,
-              !isTransitionPaused else {
+              isClockRunning else {
             return
         }
 

@@ -143,24 +143,18 @@ struct AppleMusicLyricsView: View {
                 }
                 .padding(.horizontal, 24)
             }
-            .overlay(alignment: .top) {
+            .mask(
                 LinearGradient(
-                    colors: [Color.black.opacity(0.32), Color.clear],
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.08),
+                        .init(color: .black, location: 0.86),
+                        .init(color: .clear, location: 1.0)
+                    ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 26)
-                .allowsHitTesting(false)
-            }
-            .overlay(alignment: .bottom) {
-                LinearGradient(
-                    colors: [Color.clear, Color.black.opacity(0.38)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 40)
-                .allowsHitTesting(false)
-            }
+            )
             .onScrollPhaseChange { _, newPhase in
                 handleScrollPhaseChange(newPhase, proxy: proxy)
             }
@@ -191,13 +185,14 @@ struct AppleMusicLyricsView: View {
         proxy: ScrollViewProxy
     ) -> some View {
         let blurAmount: CGFloat = {
-            if isActive || isUserScrolling || isPausedForTransition || reduceMotion || distance > 2 {
+            if isActive || isUserScrolling || reduceMotion {
                 return 0
             }
             switch distance {
+            case 0: return 0
             case 1: return 1.2
-            case 2: return 2.0
-            default: return 0
+            case 2: return 2.2
+            default: return 3.0
             }
         }()
 
@@ -205,10 +200,10 @@ struct AppleMusicLyricsView: View {
             if isActive { return 1.0 }
             if isUserScrolling { return 0.68 }
             switch distance {
+            case 0: return 1.0
             case 1: return 0.45
-            case 2: return 0.34
-            case 3: return 0.22
-            default: return 0.16
+            case 2: return 0.30
+            default: return 0.20
             }
         }()
 

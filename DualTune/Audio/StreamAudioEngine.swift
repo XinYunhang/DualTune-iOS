@@ -160,6 +160,9 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     private var playbackGeneration: UInt64 = 0
     private var pendingSeekTarget: TimeInterval? = nil
     private var seekGeneration: UInt64 = 0
+    private var isSeekInFlight: Bool = false
+    private var shouldResumeAfterSeek: Bool = false
+    private var seekStartUptime: TimeInterval = 0
     private var timeObserverToken: Any?
     private var lastCheckpointSaveUptime: TimeInterval = 0
 
@@ -236,6 +239,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
         prefetcher.invalidateAll()
+        isSeekInFlight = false
+        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -476,6 +481,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
         prefetcher.invalidateAll()
+        isSeekInFlight = false
+        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -518,6 +525,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     public func pause() {
+        isSeekInFlight = false
+        shouldResumeAfterSeek = false
         player.pause()
         isActivelyPlayingAudio = false
         wasPlayingBeforeInterruption = false
@@ -586,6 +595,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     public func stop() {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
+        isSeekInFlight = false
+        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -662,14 +673,27 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
         let effectiveDuration = max(timeStore.duration, snapshot.duration)
         let clamped = max(0, effectiveDuration > 0 ? min(time, effectiveDuration) : time)
         let targetCMTime = CMTime(seconds: clamped, preferredTimescale: 600)
-        let toleranceBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
-        let toleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
+        let seekTolerance = CMTime(seconds: 0.03, preferredTimescale: 600)
+
+        if !isSeekInFlight {
+            let isBufferingNow: Bool = {
+                if case .buffering = snapshot.status { return true }
+                return false
+            }()
+            shouldResumeAfterSeek = snapshot.isPlaying || player.timeControlStatus == .playing || isBufferingNow
+        }
+        isSeekInFlight = true
+        seekStartUptime = ProcessInfo.processInfo.systemUptime
+
+        // Pause audio pipeline while seek is settling so rapid consecutive lyric taps never creep forward.
+        player.pause()
+        isActivelyPlayingAudio = false
 
         pendingSeekTarget = clamped
         seekGeneration &+= 1
         let expectedSeekGen = seekGeneration
         timeStore.currentTime = clamped
-        onSeekPerformed?(clamped, isActivelyPlayingAudio)
+        onSeekPerformed?(clamped, false)
 
         // Safety timeout: never leave `pendingSeekTarget` locked indefinitely if rapid seek cancels or CDN stalls.
         let timeoutTask = Task { [weak self] in
@@ -679,34 +703,46 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                 guard let self,
                       self.seekGeneration == expectedSeekGen,
                       self.pendingSeekTarget != nil else { return }
+                let seekDurationMs = Int(((ProcessInfo.processInfo.systemUptime - self.seekStartUptime) * 1000).rounded())
+                self.isSeekInFlight = false
                 self.pendingSeekTarget = nil
                 let live = CMTimeGetSeconds(self.player.currentTime())
                 let actualSec = (live.isFinite && live >= 0) ? live : clamped
                 self.timeStore.currentTime = actualSec
+                let resumeAfterTimeout = self.shouldResumeAfterSeek
+                self.shouldResumeAfterSeek = false
                 self.logger.warn(
                     category: .audio,
                     "Seek completion timeout (1.5s); auto-unlocked pendingSeekTarget",
                     metadata: [
                         "targetSec": String(format: "%.2f", clamped),
                         "actualSec": String(format: "%.2f", actualSec),
+                        "seekDurationMs": "\(seekDurationMs)",
                         "seekGen": "\(expectedSeekGen)"
                     ]
                 )
+                self.onSeekPerformed?(actualSec, false)
+                if resumeAfterTimeout {
+                    self.player.play()
+                }
             }
         }
         resourceBox.replaceSeekTimeoutTask(timeoutTask)
 
-        player.seek(to: targetCMTime, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in
+        player.seek(to: targetCMTime, toleranceBefore: seekTolerance, toleranceAfter: seekTolerance) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self, self.seekGeneration == expectedSeekGen else { return }
                 self.resourceBox.replaceSeekTimeoutTask(nil)
+                self.isSeekInFlight = false
                 self.pendingSeekTarget = nil
 
+                let seekDurationMs = Int(((ProcessInfo.processInfo.systemUptime - self.seekStartUptime) * 1000).rounded())
                 let live = CMTimeGetSeconds(self.player.currentTime())
                 let settledTime = (live.isFinite && live >= 0) ? live : clamped
                 self.timeStore.currentTime = settledTime
-                self.onSeekPerformed?(settledTime, self.isActivelyPlayingAudio)
                 self.persistSessionCheckpoint(force: true)
+                let resumePlayback = self.shouldResumeAfterSeek
+                self.shouldResumeAfterSeek = false
 
                 self.logger.info(
                     category: .audio,
@@ -715,9 +751,15 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
                         "finished": finished ? "true" : "false",
                         "targetSec": String(format: "%.2f", clamped),
                         "actualSec": String(format: "%.2f", settledTime),
+                        "seekDurationMs": "\(seekDurationMs)",
                         "seekGen": "\(expectedSeekGen)"
                     ]
                 )
+
+                self.onSeekPerformed?(settledTime, false)
+                if resumePlayback {
+                    self.player.play()
+                }
 
                 let syncedSnapshot = PlaybackSnapshot(
                     status: self.snapshot.status,
@@ -823,6 +865,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     ) {
         resourceBox.replaceResolveTask(nil)
         resourceBox.replaceSeekTimeoutTask(nil)
+        isSeekInFlight = false
+        shouldResumeAfterSeek = false
         playbackGeneration &+= 1
         pendingSeekTarget = nil
         seekGeneration &+= 1
@@ -1411,6 +1455,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
 
         if case .failed = snapshot.status { return }
         if case .resolvingStream = snapshot.status { return }
+        // Ignore transient `.paused` updates emitted internally while `seek(to:)` freezes audio playback.
+        if isSeekInFlight && status == .paused { return }
 
         let nextStatus: PlaybackStatus
         switch status {
@@ -1598,6 +1644,8 @@ public final class StreamAudioEngine: ObservableObject, AudioPlaybackEngine {
     }
 
     private func failPlayback(track: Track, error: PlaybackError) {
+        isSeekInFlight = false
+        shouldResumeAfterSeek = false
         player.pause()
         isActivelyPlayingAudio = false
         updateSnapshot { state in

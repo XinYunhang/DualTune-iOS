@@ -217,7 +217,7 @@ public final class LyricsSyncEngine {
         let targetAudioTime = max(0, line.startTime - lyricOffset + 0.02)
 
         optimisticActiveID = line.id
-        optimisticLockUntilUptime = now + 0.75
+        optimisticLockUntilUptime = now + 0.90
         if activeBreathingIndex != nil {
             activeBreathingIndex = nil
         }
@@ -225,7 +225,9 @@ public final class LyricsSyncEngine {
             activeLineIndex = index
         }
 
-        clock.reanchor(engineTime: targetAudioTime, isPlaying: isClockRunning, forceSnap: true, at: now)
+        // Unconditionally snap clock to tapped target and hold running=false until seek settles.
+        isClockRunning = false
+        clock.reanchor(engineTime: targetAudioTime, isPlaying: false, forceSnap: true, at: now)
         clockRevision &+= 1
 
         seekHandler?(targetAudioTime)

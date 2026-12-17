@@ -15,10 +15,11 @@ struct FullScreenPlayerView: View {
     @ObservedObject var sleepTimer: SleepTimerManager
     let onDismiss: () -> Void
 
-    @Namespace private var playerNamespace
     @StateObject private var volumeController = SystemVolumeController()
 
     @State private var displayMode: PlayerDisplayMode = .nowPlaying
+    @State private var showLyricsContent: Bool = false
+    @State private var lyricsOpacity: Double = 0
     @State private var dismissDragOffsetY: CGFloat = 0
     @State private var isDraggingProgress: Bool = false
     @State private var isModeTransitioning: Bool = false
@@ -61,35 +62,20 @@ struct FullScreenPlayerView: View {
                 isPaused: isDraggingDown || isModeTransitioning
             )
             .ignoresSafeArea(.all)
-            .clipShape(RoundedRectangle(cornerRadius: isDraggingDown ? 36 : 0, style: .continuous))
 
             VStack(spacing: 0) {
                 topHandleBar
                     .padding(.horizontal, 24)
                     .gesture(pullToDismissGesture)
 
-                Group {
-                    switch displayMode {
-                    case .nowPlaying:
-                        nowPlayingUpperStage
-                            .padding(.horizontal, 24)
-                            .gesture(pullToDismissGesture)
-                            .transition(.opacity)
-                    case .lyrics:
-                        lyricsUpperStage
-                            .transition(.opacity)
-                    case .queue:
-                        queueStage
-                            .padding(.horizontal, 24)
-                            .transition(.opacity)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                upperInteractiveStage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if displayMode == .lyrics && activeLyricsHasTranslation {
+                if displayMode == .lyrics && activeLyricsHasTranslation && showLyricsContent {
                     floatingTranslationBar
                         .padding(.horizontal, 24)
-                        .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                        .opacity(lyricsOpacity)
+                        .transition(.opacity.combined(with: .scale(scale: 0.90)))
                 }
 
                 if displayMode != .queue {
@@ -160,18 +146,48 @@ struct FullScreenPlayerView: View {
             }
     }
 
-    // MARK: - Mode Transition Helper
+    // MARK: - Mode Transition Helper (Soft Spring Cover + Staggered Lyrics Fade)
 
     private func switchDisplayMode(to target: PlayerDisplayMode) {
+        guard displayMode != target else { return }
         modeTransitionTask?.cancel()
         isModeTransitioning = true
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-            displayMode = target
-        }
-        modeTransitionTask = Task {
-            try? await Task.sleep(nanoseconds: 340_000_000)
-            guard !Task.isCancelled else { return }
-            isModeTransitioning = false
+
+        if target == .lyrics {
+            showLyricsContent = false
+            lyricsOpacity = 0
+            withAnimation(.spring(response: 0.56, dampingFraction: 0.88)) {
+                displayMode = .lyrics
+            }
+            modeTransitionTask = Task {
+                // Let the persistent artwork spring launch smoothly before mounting the scrolled lyrics stack.
+                try? await Task.sleep(nanoseconds: 65_000_000)
+                guard !Task.isCancelled else { return }
+                showLyricsContent = true
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.28)) {
+                    lyricsOpacity = 1.0
+                }
+                try? await Task.sleep(nanoseconds: 460_000_000)
+                guard !Task.isCancelled else { return }
+                isModeTransitioning = false
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.12)) {
+                lyricsOpacity = 0
+            }
+            withAnimation(.spring(response: 0.56, dampingFraction: 0.88)) {
+                displayMode = target
+            }
+            modeTransitionTask = Task {
+                try? await Task.sleep(nanoseconds: 140_000_000)
+                guard !Task.isCancelled else { return }
+                showLyricsContent = false
+                try? await Task.sleep(nanoseconds: 380_000_000)
+                guard !Task.isCancelled else { return }
+                isModeTransitioning = false
+            }
         }
     }
 
@@ -202,37 +218,98 @@ struct FullScreenPlayerView: View {
         .contentShape(Rectangle())
     }
 
-    // MARK: - Mode 1: Now Playing Upper Stage
+    // MARK: - Shared Upper Stage (Single Persistent Artwork Across Now Playing <-> Lyrics)
 
-    private var nowPlayingUpperStage: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 4)
+    private var hasInlineNotice: Bool {
+        if case .failed = snapshot.status { return true }
+        if isTrialStream { return true }
+        if sleepTimer.isFadingOut { return true }
+        return false
+    }
 
-            ArtworkThumbnailView(
-                url: snapshot.currentTrack?.coverURL,
-                cornerRadius: 12,
-                fallbackSymbol: "music.note",
-                fallbackAccent: Color.white
-            )
-            .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace)
-            .aspectRatio(1, contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: 356)
-            .shadow(
-                color: Color.black.opacity(snapshot.isPlaying ? 0.44 : 0.22),
-                radius: snapshot.isPlaying ? 26 : 12,
-                x: 0,
-                y: snapshot.isPlaying ? 15 : 7
-            )
-            .scaleEffect(snapshot.isPlaying ? 1.0 : 0.83)
-            .animation(.spring(response: 0.45, dampingFraction: 0.78), value: snapshot.isPlaying)
+    private var upperInteractiveStage: some View {
+        GeometryReader { geo in
+            let horizontalPadding: CGFloat = 24
+            let availableWidth = max(160, geo.size.width - horizontalPadding * 2)
+            let reservedMetaHeight: CGFloat = hasInlineNotice ? 106 : 84
+            let availableArtworkHeight = max(160, geo.size.height - reservedMetaHeight - 16)
+            let bigArtworkSize = min(availableWidth, min(356, availableArtworkHeight))
 
-            Spacer(minLength: 16)
+            let isLyricsMode = (displayMode == .lyrics)
+            let isQueueMode = (displayMode == .queue)
 
-            trackMetaRow
-            inlineNoticeSection
-                .padding(.top, 6)
+            let targetSize: CGFloat = isLyricsMode ? 50 : bigArtworkSize
+            let targetCornerRadius: CGFloat = isLyricsMode ? 8 : 12
+            let targetCenterX: CGFloat = isLyricsMode ? (horizontalPadding + 25) : (geo.size.width * 0.5)
+            let bigStageHeight = max(bigArtworkSize, geo.size.height - reservedMetaHeight)
+            let targetCenterY: CGFloat = isLyricsMode ? 25 : (bigStageHeight * 0.5)
+            let targetScale: CGFloat = isLyricsMode ? 1.0 : (snapshot.isPlaying ? 1.0 : 0.83)
+
+            ZStack(alignment: .topLeading) {
+                if displayMode == .nowPlaying {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        trackMetaRow
+                        inlineNoticeSection
+                            .padding(.top, 6)
+                    }
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.bottom, 12)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(pullToDismissGesture)
+                    .transition(.opacity)
+                } else if displayMode == .lyrics {
+                    VStack(spacing: 8) {
+                        lyricsTopCompactHeader
+                            .padding(.horizontal, horizontalPadding)
+                            .gesture(pullToDismissGesture)
+
+                        if showLyricsContent {
+                            AppleMusicLyricsView(
+                                coordinator: coordinator,
+                                lyricsSync: coordinator.lyricsSync,
+                                currentTrack: snapshot.currentTrack,
+                                isPausedForTransition: isDraggingDown || isModeTransitioning
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(lyricsOpacity)
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                    .transition(.opacity)
+                } else {
+                    queueStage
+                        .padding(.horizontal, horizontalPadding)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .transition(.opacity)
+                }
+
+                // Single persistent ArtworkThumbnailView stays mounted across Now Playing <-> Lyrics,
+                // avoiding any matchedGeometryEffect view destruction/rebuild stutter.
+                ArtworkThumbnailView(
+                    url: snapshot.currentTrack?.coverURL,
+                    cornerRadius: targetCornerRadius,
+                    fallbackSymbol: "music.note",
+                    fallbackAccent: Color.white
+                )
+                .frame(width: targetSize, height: targetSize)
+                .shadow(
+                    color: Color.black.opacity(isLyricsMode ? 0.28 : (snapshot.isPlaying ? 0.44 : 0.22)),
+                    radius: isLyricsMode ? 8 : (snapshot.isPlaying ? 26 : 12),
+                    x: 0,
+                    y: isLyricsMode ? 4 : (snapshot.isPlaying ? 15 : 7)
+                )
+                .scaleEffect(targetScale)
+                .position(x: targetCenterX, y: targetCenterY)
+                .opacity(isQueueMode ? 0 : 1)
+                .allowsHitTesting(false)
+                .animation(.spring(response: 0.56, dampingFraction: 0.88), value: displayMode)
+                .animation(.spring(response: 0.45, dampingFraction: 0.78), value: snapshot.isPlaying)
+            }
         }
-        .padding(.bottom, 12)
     }
 
     private var trackMetaRow: some View {
@@ -451,23 +528,7 @@ struct FullScreenPlayerView: View {
         }
     }
 
-    // MARK: - Mode 2: Lyrics Upper Stage (Matched Artwork + Right Buttons + Full-Bleed Lyrics)
-
-    private var lyricsUpperStage: some View {
-        VStack(spacing: 8) {
-            lyricsTopCompactHeader
-                .padding(.horizontal, 24)
-                .gesture(pullToDismissGesture)
-
-            AppleMusicLyricsView(
-                coordinator: coordinator,
-                lyricsSync: coordinator.lyricsSync,
-                currentTrack: snapshot.currentTrack,
-                isPausedForTransition: isDraggingDown || isModeTransitioning
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
+    // MARK: - Mode 2: Lyrics Compact Header (50x50 Slot Owned by Persistent Artwork)
 
     private var lyricsTopCompactHeader: some View {
         HStack(spacing: 12) {
@@ -476,15 +537,8 @@ struct FullScreenPlayerView: View {
                 switchDisplayMode(to: .nowPlaying)
             } label: {
                 HStack(spacing: 12) {
-                    ArtworkThumbnailView(
-                        url: snapshot.currentTrack?.coverURL,
-                        cornerRadius: 8,
-                        fallbackSymbol: "music.note",
-                        fallbackAccent: Color.white
-                    )
-                    .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace)
-                    .frame(width: 50, height: 50)
-                    .shadow(color: Color.black.opacity(0.28), radius: 8, x: 0, y: 4)
+                    Color.clear
+                        .frame(width: 50, height: 50)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(snapshot.currentTrack?.title ?? "未在播放")

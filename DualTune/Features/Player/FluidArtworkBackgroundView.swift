@@ -70,6 +70,7 @@ struct FluidArtworkBackgroundView: View {
                     endPoint: .bottom
                 )
             }
+            .ignoresSafeArea(.all)
             .drawingGroup()
             .ignoresSafeArea(.all)
         }

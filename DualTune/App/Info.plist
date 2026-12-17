@@ -34,6 +34,8 @@
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>NSMotionUsageDescription</key>
+	<string>横屏浏览唱片架时，根据手机左右倾斜的角度滚动唱片。</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

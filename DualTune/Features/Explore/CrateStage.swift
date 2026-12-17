@@ -5,9 +5,12 @@ struct CrateStage: UIViewRepresentable {
     let index: Int
     let wide: Bool
     let reduced: Bool
+    let tiltRotation: Int
     let focus: (Int, CrateInk) -> Void
     let open: () -> Void
     let close: () -> Void
+
+    static func dismantleUIView(_ view: StageView, coordinator: ()) { view.stopMotion() }
 
     func makeUIView(context: Context) -> StageView { StageView(self) }
     func updateUIView(_ view: StageView, context: Context) { view.configure(self) }
@@ -18,6 +21,8 @@ final class StageView: UIView, UIScrollViewDelegate {
     private var stage: CrateStage
     private let scroll = UIScrollView()
     private var boxes: [Int: RecordCase] = [:]
+    private let tilt = CrateTilt()
+    private var tilting = false
     private var current: Int
     private var previousSize: CGSize = .zero
     private var layingOut = false
@@ -37,6 +42,7 @@ final class StageView: UIView, UIScrollViewDelegate {
         scroll.showsHorizontalScrollIndicator = false
         scroll.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         addSubview(scroll)
+        tilt.advance = { [weak self] delta in self?.advance(delta) }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -47,6 +53,57 @@ final class StageView: UIView, UIScrollViewDelegate {
             setNeedsLayout()
         }
         stage = next
+        updateMotion()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateMotion()
+    }
+
+    func stopMotion() {
+        tilt.stop()
+        tilting = false
+    }
+
+    private func updateMotion() {
+        let enabled = window != nil && stage.wide && count > 1 && stage.tiltRotation != 0
+        tilt.configure(rotation: enabled ? stage.tiltRotation : 0)
+        if !enabled && tilting && stage.wide { settle() }
+        if !stage.wide { tilting = false }
+    }
+
+    private func settle() {
+        tilting = false
+        guard !scroll.isTracking, !scroll.isDecelerating else { return }
+        scroll.setContentOffset(point(Int(position.rounded())), animated: !stage.reduced)
+    }
+
+    private func advance(_ delta: CGFloat) {
+        guard !layingOut, previousSize != .zero, stage.wide else { return }
+        guard !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else {
+            tilt.suspend()
+            return
+        }
+        guard delta != 0 else {
+            if tilting { settle() }
+            return
+        }
+        tilting = true
+        var next = position + delta
+        let length = CGFloat(count)
+        if loops {
+            if next < length { next += length }
+            if next >= 2 * length { next -= length }
+        } else {
+            next = min(length - 1, max(0, next))
+        }
+        scroll.contentOffset = CGPoint(x: next * step, y: 0)
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        tilting = false
+        tilt.suspend()
     }
 
     override func layoutSubviews() {
@@ -140,6 +197,8 @@ final class StageView: UIView, UIScrollViewDelegate {
     }
 
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
+        tilt.suspend()
+        tilting = false
         let location = tap.location(in: self)
         let ordered = boxes.sorted { $0.value.layer.zPosition > $1.value.layer.zPosition }
         for (slot, box) in ordered where box.layer.opacity > 0.1 {

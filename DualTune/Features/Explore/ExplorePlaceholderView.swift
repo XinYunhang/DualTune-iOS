@@ -56,6 +56,7 @@ struct ExplorePlaceholderView: View {
                 }
             }
             .sensoryFeedback(.selection, trigger: filter)
+            .sensoryFeedback(.impact(weight: .light), trigger: session?.id)
             .task(id: library) {
                 let items = await library.merged(using: coordinator.cacheStore)
                 guard !Task.isCancelled else { return }
@@ -107,7 +108,7 @@ struct ExplorePlaceholderView: View {
                 .padding(.bottom, 14)
             }
             .scrollIndicators(.hidden)
-            .background(Color(white: 0.045))
+            .background(Color(uiColor: .systemBackground))
             .onChange(of: selected) { old, new in
                 if let new, old != nil, session != nil { proxy.scrollTo(new, anchor: .center) }
             }
@@ -123,6 +124,9 @@ private struct CratePlayer: View {
     @State private var index: Int
     @State private var tint: Color
     @State private var rotation = 0
+    @State private var pinned = false
+    @State private var tiltEnabled = true
+    @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduced
 
@@ -145,7 +149,8 @@ private struct CratePlayer: View {
                 RadialGradient(colors: [tint.opacity(0.68), tint.opacity(0.26), .black],
                                center: .center, startRadius: 0, endRadius: max(size.width, size.height) * 0.65)
                     .animation(.smooth(duration: 0.5), value: tint)
-                CrateStage(records: session.records, index: index, wide: wide, reduced: reduced) { item, ink in
+                CrateStage(records: session.records, index: index, wide: wide, reduced: reduced,
+                           tiltRotation: tiltEnabled && phase == .active ? rotation : 0) { item, ink in
                     tint = ink.paper
                     if item != index {
                         index = item
@@ -178,7 +183,26 @@ private struct CratePlayer: View {
                             Text("唱片架").font(.headline)
                         }
                         Spacer()
+                        if wide {
+                            Button {
+                                tiltEnabled.toggle()
+                            } label: {
+                                Image(systemName: tiltEnabled ? "gyroscope" : "pause.circle")
+                                    .frame(width: 42, height: 42)
+                            }
+                            .accessibilityLabel(tiltEnabled ? "暂停倾斜滚动" : "启用倾斜滚动")
+                            Button {
+                                pinned.toggle()
+                                if !pinned { followOrientation() }
+                            } label: {
+                                Image(systemName: pinned ? "lock.fill" : "lock.open")
+                                    .frame(width: 42, height: 42)
+                                    .background(.white.opacity(pinned ? 0.18 : 0), in: Circle())
+                            }
+                            .accessibilityLabel(pinned ? "取消固定横屏" : "固定横屏")
+                        }
                         Button {
+                            pinned = false
                             turn(turned ? 0 : 90)
                         } label: {
                             Image(systemName: "rotate.right").frame(width: 42, height: 42)
@@ -199,7 +223,10 @@ private struct CratePlayer: View {
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .statusBarHidden()
-        .sensoryFeedback(.selection, trigger: index)
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.65), trigger: index)
+        .sensoryFeedback(.impact(weight: .medium), trigger: pinned)
+        .sensoryFeedback(.selection, trigger: tiltEnabled)
+        .sensoryFeedback(.selection, trigger: rotation)
         .onAppear {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             followOrientation()
@@ -211,6 +238,7 @@ private struct CratePlayer: View {
     }
 
     private func followOrientation() {
+        guard !pinned else { return }
         switch UIDevice.current.orientation {
         case .landscapeLeft: turn(90)
         case .landscapeRight: turn(-90)

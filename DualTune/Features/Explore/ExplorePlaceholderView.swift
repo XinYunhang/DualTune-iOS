@@ -1,164 +1,225 @@
 import SwiftUI
 
+private struct CrateSession: Identifiable {
+    let records: [CrateRecord]
+    let tracks: [Track]
+    let start: Int
+    var id: String { records[start].id }
+}
+
 struct ExplorePlaceholderView: View {
     let coordinator: AppCoordinator
     @State private var playlists: [Playlist] = []
     @State private var ready = false
     @State private var filter = CrateFilter.all
-    @State private var spines = false
-    @State private var focus: String?
-    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var session: CrateSession?
+    @State private var destination: Playlist?
+    @State private var pending: Playlist?
+    @State private var selected: String?
+    @Namespace private var transition
 
     var body: some View {
         let library = CrateLibrary(coordinator)
-        NavigationStack {
-            CrateBrowser(coordinator: coordinator, playlists: playlists,
-                         loading: !ready || library.loading, filter: filter,
-                         spines: spines, focus: $focus)
-                .safeAreaInset(edge: .bottom, spacing: 0) { filters }
-                .unifiedTabHeader("唱片架", coordinator: coordinator) {
-                    Button {
-                        withAnimation(reduced ? .smooth : .spring(duration: 0.42)) {
-                            spines.toggle()
-                        }
-                    } label: {
-                        Label(spines ? "翻阅" : "侧脊", systemImage: spines ? "square.stack" : "books.vertical")
-                            .labelStyle(.titleAndIcon)
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .sensoryFeedback(.selection, trigger: spines)
-                .task(id: library) {
-                    let items = await library.merged(using: coordinator.cacheStore)
-                    guard !Task.isCancelled else { return }
-                    playlists = items
-                    ready = true
-                }
-        }
-    }
-
-    private var filters: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                ForEach(CrateFilter.allCases, id: \.self) { item in
-                    Button {
-                        withAnimation(.smooth(duration: 0.32)) {
-                            focus = nil
-                            filter = item
-                        }
-                    } label: {
-                        Text(item.rawValue)
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .foregroundStyle(filter == item ? Color(.systemBackground) : Color.primary)
-                            .glassEffect(.regular.tint(filter == item ? .primary : nil).interactive(), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(item == filter ? .isSelected : [])
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-        }
-        .defaultScrollAnchor(.center, for: .alignment)
-        .scrollIndicators(.hidden)
-        .sensoryFeedback(.selection, trigger: filter)
-    }
-}
-
-private struct CrateBrowser: View {
-    let coordinator: AppCoordinator
-    @Namespace private var playlistNamespace
-    let playlists: [Playlist]
-    let loading: Bool
-    let filter: CrateFilter
-    let spines: Bool
-    @Binding var focus: String?
-    @State private var tint = Color.secondary
-    @Environment(\.accessibilityReduceMotion) private var reduced
-
-    var body: some View {
         let tracks = filter == .recent ? coordinator.recentTracks : []
         let records = CrateRecord.records(playlists, recent: tracks, filter: filter)
-        let current = records.first { $0.id == focus } ?? records.first
-        Group {
-            if records.isEmpty {
-                if loading && filter != .recent {
-                    ProgressView("正在整理唱片架")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background {
-                            RoundedRectangle(cornerRadius: 8).fill(.secondary.opacity(0.1))
-                                .aspectRatio(1, contentMode: .fit).padding(40)
+        NavigationStack {
+            Group {
+                if !records.isEmpty {
+                    shelf(records, tracks: tracks)
+                } else if filter != .recent && (!ready || library.loading) {
+                    VStack(spacing: 3) {
+                        ForEach(0..<9) { _ in
+                            RoundedRectangle(cornerRadius: 4).fill(.secondary.opacity(0.12)).frame(height: 46)
                         }
+                    }
+                    .padding(.horizontal, 10)
+                    .overlay { ProgressView() }
                 } else {
                     ContentUnavailableView(filter == .recent ? "暂无播放记录" : "暂无歌单",
                                            systemImage: "opticaldisc",
                                            description: Text(filter == .all ? "请登录音乐平台或刷新资料库" : "试试其他筛选条件"))
                 }
-            } else {
-                GeometryReader { viewport in
-                    let disableTilt = spines || reduced
-                    let side = max(1, min(viewport.size.width - 44, viewport.size.height * 0.62))
-                    ScrollView {
-                        LazyVStack(spacing: spines ? 1 : 16) {
-                            ForEach(records) { record in
-                                entry(record, tracks: tracks)
-                                    .buttonStyle(.plain)
-                                    .frame(width: spines ? max(1, viewport.size.width - 28) : side,
-                                           height: spines ? nil : side)
-                                    .scrollTransition(.interactive, axis: .vertical) { view, phase in
-                                        let amount: CGFloat = disableTilt ? 0 : CGFloat(phase.value)
-                                        let angle = Angle.degrees(-63 * Double(amount))
-                                        let scale: CGFloat = 1 - abs(amount) * 0.12
-                                        let shift: CGFloat = -amount * side * 0.22
-                                        return view
-                                            .rotation3DEffect(angle, axis: (x: 1, y: 0, z: 0), perspective: 0.65)
-                                            .scaleEffect(scale)
-                                            .offset(y: shift)
-                                    }
-                            }
+            }
+            .unifiedTabHeader("唱片架", coordinator: coordinator) {
+                Menu {
+                    Picker("来源", selection: $filter) {
+                        ForEach(CrateFilter.allCases, id: \.self) { item in
+                            Text(item.rawValue).tag(item)
                         }
-                        .scrollTargetLayout()
                     }
-                    .contentMargins(.vertical, spines ? 10 : (viewport.size.height - side) / 2, for: .scrollContent)
-                    .scrollTargetBehavior(.viewAligned(limitBehavior: spines ? .never : .alwaysByOne, anchor: .center))
-                    .scrollPosition(id: $focus, anchor: .center)
-                    .scrollIndicators(.hidden)
-                    .id(filter)
+                } label: {
+                    Label(filter.rawValue, systemImage: "line.3.horizontal.decrease")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .glassEffect(.regular.interactive(), in: Capsule())
                 }
             }
-        }
-        .background {
-            LinearGradient(colors: [tint.opacity(0.28), tint.opacity(0.65), tint.opacity(0.12)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-        }
-        .task(id: current?.cover) {
-            var color = Color.secondary
-            if let url = current?.cover, let ink = await CratePress.shared.ink(for: url) {
-                color = ink.paper
+            .sensoryFeedback(.selection, trigger: filter)
+            .task(id: library) {
+                let items = await library.merged(using: coordinator.cacheStore)
+                guard !Task.isCancelled else { return }
+                playlists = items
+                ready = true
             }
-            guard !Task.isCancelled else { return }
-            withAnimation(.smooth(duration: 0.55)) { tint = color }
+            .navigationDestination(item: $destination) { playlist in
+                PlaylistDetailView(playlist: playlist, coordinator: coordinator, audioEngine: coordinator.audioEngine)
+                    .navigationTransition(.zoom(sourceID: "list/" + playlist.id, in: transition))
+            }
+            .fullScreenCover(item: $session, onDismiss: {
+                if let pending {
+                    destination = pending
+                    self.pending = nil
+                }
+            }) { snapshot in
+                CratePlayer(session: snapshot, selected: $selected) { item in
+                    if let playlist = item.playlist {
+                        pending = playlist
+                    } else if let index = item.trackIndex {
+                        coordinator.playPlaylistTracks(snapshot.tracks, startIndex: index)
+                    }
+                    session = nil
+                }
+                .navigationTransition(.zoom(sourceID: selected ?? snapshot.id, in: transition))
+            }
         }
     }
 
-    @ViewBuilder private func entry(_ record: CrateRecord, tracks: [Track]) -> some View {
-        if let playlist = record.playlist {
-            PlaylistZoomLink(playlist: playlist, coordinator: coordinator, namespace: playlistNamespace) {
-                CrateSleeve(record: record, spine: spines)
+    private func shelf(_ records: [CrateRecord], tracks: [Track]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(Array(records.enumerated()), id: \.element.id) { index, item in
+                        Button {
+                            selected = item.id
+                            session = CrateSession(records: records, tracks: tracks, start: index)
+                        } label: {
+                            CrateRow(record: item)
+                                .matchedTransitionSource(id: item.id, in: transition)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(item.title)，\(item.platform.displayName)，\(item.subtitle)")
+                        .accessibilityHint("展开唱片")
+                        .id(item.id)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.bottom, 14)
             }
-        } else if let index = record.trackIndex {
-            Button {
-                coordinator.playPlaylistTracks(tracks, startIndex: index)
-            } label: {
-                CrateSleeve(record: record, spine: spines)
+            .scrollIndicators(.hidden)
+            .background(Color(white: 0.045))
+            .onChange(of: selected) { old, new in
+                if let new, old != nil, session != nil { proxy.scrollTo(new, anchor: .center) }
             }
         }
+        .id(filter)
+    }
+}
+
+private struct CratePlayer: View {
+    let session: CrateSession
+    @Binding var selected: String?
+    let open: (CrateRecord) -> Void
+    @State private var index: Int
+    @State private var tint: Color
+    @State private var rotation = 0
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    init(session: CrateSession, selected: Binding<String?>, open: @escaping (CrateRecord) -> Void) {
+        self.session = session
+        _selected = selected
+        self.open = open
+        _index = State(initialValue: session.start)
+        _tint = State(initialValue: session.records[session.start].stock.paper)
+    }
+
+    private var current: CrateRecord { session.records[index] }
+
+    var body: some View {
+        GeometryReader { area in
+            let turned = rotation != 0
+            let size = turned ? CGSize(width: area.size.height, height: area.size.width) : area.size
+            let wide = size.width > size.height
+            ZStack {
+                RadialGradient(colors: [tint.opacity(0.68), tint.opacity(0.26), .black],
+                               center: .center, startRadius: 0, endRadius: max(size.width, size.height) * 0.65)
+                    .animation(.smooth(duration: 0.5), value: tint)
+                CrateStage(records: session.records, index: index, wide: wide, reduced: reduced) { item, ink in
+                    tint = ink.paper
+                    if item != index {
+                        index = item
+                        selected = current.id
+                    }
+                } open: {
+                    open(current)
+                } close: {
+                    dismiss()
+                }
+                .padding(.top, wide ? 31 : 50)
+                .padding(.bottom, wide ? 10 : 31)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(current.title)
+                .accessibilityHint(current.playlist == nil ? "播放" : "打开歌单")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { open(current) }
+
+                VStack {
+                    HStack {
+                        Button { dismiss() } label: {
+                            Image(systemName: "chevron.backward").frame(width: 42, height: 42)
+                        }
+                        .accessibilityLabel("返回唱片架")
+                        Spacer()
+                        if wide {
+                            Text(current.title).font(.subheadline.bold())
+                            Text(current.subtitle).font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("唱片架").font(.headline)
+                        }
+                        Spacer()
+                        Button {
+                            turn(turned ? 0 : 90)
+                        } label: {
+                            Image(systemName: "rotate.right").frame(width: 42, height: 42)
+                        }
+                        .accessibilityLabel(turned ? "切换竖屏" : "切换横屏")
+                    }
+                    .lineLimit(1)
+                    .padding(.horizontal, wide ? 46 : 14)
+                    .padding(.top, wide ? 2 : max(44, area.safeAreaInsets.top))
+                    Spacer()
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .rotationEffect(.degrees(Double(rotation)))
+            .position(x: area.size.width / 2, y: area.size.height / 2)
+        }
+        .background(.black)
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+        .statusBarHidden()
+        .sensoryFeedback(.selection, trigger: index)
+        .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            followOrientation()
+        }
+        .onDisappear { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            followOrientation()
+        }
+    }
+
+    private func followOrientation() {
+        switch UIDevice.current.orientation {
+        case .landscapeLeft: turn(90)
+        case .landscapeRight: turn(-90)
+        case .portrait: turn(0)
+        default: break
+        }
+    }
+
+    private func turn(_ degrees: Int) {
+        withAnimation(reduced ? nil : .smooth(duration: 0.36)) { rotation = degrees }
     }
 }

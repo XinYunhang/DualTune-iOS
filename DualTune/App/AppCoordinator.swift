@@ -132,6 +132,7 @@ public final class AppCoordinator {
     public let sourceHub: MusicSourceHub
     public let audioEngine: StreamAudioEngine
     public let sleepTimer: SleepTimerManager
+    public let cacheStore: LocalLibraryCacheStore
     public let logger: AppLogger
 
     // MARK: - Preferences
@@ -194,6 +195,7 @@ public final class AppCoordinator {
     public private(set) var activeLyricsDocument: ParsedLyricsDocument? = nil
     public private(set) var isLoadingLyrics: Bool = false
     public private(set) var lyricsErrorMessage: String? = nil
+    public private(set) var lyricOffsets: [String: TimeInterval] = [:]
 
     // MARK: - Auth State
 
@@ -224,12 +226,14 @@ public final class AppCoordinator {
         sourceHub: MusicSourceHub = .shared,
         audioEngine: StreamAudioEngine = .shared,
         sleepTimer: SleepTimerManager = .shared,
+        cacheStore: LocalLibraryCacheStore = .shared,
         logger: AppLogger = .shared
     ) {
         self.keychain = keychain
         self.sourceHub = sourceHub
         self.audioEngine = audioEngine
         self.sleepTimer = sleepTimer
+        self.cacheStore = cacheStore
         self.logger = logger
         self.preferredQuality = qualityBox.get()
 
@@ -256,6 +260,8 @@ public final class AppCoordinator {
         self.recentTracks = Self.loadRecentTracks()
         self.searchHistory = Self.loadSearchHistory()
         self.favoriteTrackIDs = Self.loadFavoriteTrackIDs()
+        self.lyricOffsets = cacheStore.loadLyricOffsets()
+        self.playlists = cacheStore.loadCachedPlaylists(filter: playlistFilter)
 
         sleepTimer.attach(to: audioEngine)
 
@@ -282,7 +288,7 @@ public final class AppCoordinator {
 
     // MARK: - Lifecycle
 
-    /// Silently validates persisted Keychain credentials on app startup.
+    /// Silently validates persisted Keychain credentials on app startup and performs SWR playlist refresh.
     public func bootstrap() async {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
@@ -293,9 +299,34 @@ public final class AppCoordinator {
         )
         await refreshAllAuthStatuses()
 
+        // Reconcile local playlist cache against verified accounts; keep stale cache only on transient offline states.
+        var invalidatedCache = false
+        for platform in MusicPlatform.allCases {
+            let status = authStatuses[platform] ?? .loggedOut
+            switch status {
+            case .loggedOut:
+                if cacheStore.loadCachedPlatformPlaylists(for: platform) != nil {
+                    cacheStore.clearPlatformCache(for: platform)
+                    invalidatedCache = true
+                }
+            case let .authenticated(account):
+                if let cachedAccount = cacheStore.cachedAccountKey(for: platform),
+                   cachedAccount != account.userId {
+                    cacheStore.clearPlatformCache(for: platform)
+                    invalidatedCache = true
+                }
+            case .expired, .awaitingQRScan, .qrScannedAwaitingConfirm:
+                break
+            }
+        }
+
+        if invalidatedCache {
+            hydrateCachedPlaylistsForCurrentFilter()
+        }
+
         let hasAnySession = authStatuses.values.contains { $0.isAuthenticated }
-        if hasAnySession && playlists.isEmpty {
-            await refreshPlaylists()
+        if hasAnySession {
+            await refreshPlaylists(silent: !playlists.isEmpty)
         }
     }
 
@@ -448,21 +479,105 @@ public final class AppCoordinator {
 
     // MARK: - Playlists
 
-    public func refreshPlaylists() async {
-        isLoadingPlaylists = true
-        defer { isLoadingPlaylists = false }
+    public func hydrateCachedPlaylistsForCurrentFilter() {
+        let cached = cacheStore.loadCachedPlaylists(filter: playlistFilter)
+        if cached != playlists {
+            playlists = cached
+        }
+    }
+
+    public func refreshPlaylists(silent: Bool = false) async {
+        let shouldShowSpinner = !silent || playlists.isEmpty
+        if shouldShowSpinner {
+            isLoadingPlaylists = true
+        }
+        defer {
+            if shouldShowSpinner {
+                isLoadingPlaylists = false
+            }
+        }
 
         let outcome = await sourceHub.fetchUserPlaylists(filter: playlistFilter)
-        playlists = outcome.playlists
-        playlistErrors = outcome.platformErrors
+        let queriedPlatforms = playlistFilter.targetPlatforms
+
+        var mergedByPlatform: [Playlist] = []
+        for platform in queriedPlatforms {
+            if outcome.platformErrors[platform] == nil {
+                let freshForPlatform = outcome.playlists.filter { $0.platform == platform }
+                let accountKey = authStatuses[platform]?.account?.userId
+                cacheStore.savePlaylists(freshForPlatform, for: platform, accountKey: accountKey)
+                mergedByPlatform.append(contentsOf: freshForPlatform)
+            } else if let cachedForPlatform = cacheStore.loadCachedPlatformPlaylists(for: platform) {
+                // Retain cached playlists when offline or encountering transient API errors.
+                mergedByPlatform.append(contentsOf: cachedForPlatform.playlists)
+            }
+        }
+
+        mergedByPlatform.sort { lhs, rhs in
+            if lhs.isLikedPlaylist != rhs.isLikedPlaylist {
+                return lhs.isLikedPlaylist
+            }
+            return false
+        }
+
+        if mergedByPlatform != playlists {
+            playlists = mergedByPlatform
+        }
+
+        if silent && !mergedByPlatform.isEmpty {
+            playlistErrors = [:]
+        } else {
+            playlistErrors = outcome.platformErrors
+        }
     }
 
     public func dismissPlaylistError(for platform: MusicPlatform) {
         playlistErrors.removeValue(forKey: platform)
     }
 
+    public func cachedTracks(for playlist: Playlist) -> [Track]? {
+        cacheStore.loadCachedTracks(for: playlist)
+    }
+
     public func fetchTracks(for playlist: Playlist) async throws -> [Track] {
-        try await sourceHub.fetchPlaylistTracks(playlist: playlist)
+        let fresh = try await sourceHub.fetchPlaylistTracks(playlist: playlist)
+        cacheStore.saveTracks(fresh, for: playlist)
+        return fresh
+    }
+
+    // MARK: - Per-Track Lyric Offset Fine-Tuning
+
+    /// Positive offset advances lyrics earlier relative to playback clock ("提前"); negative delays lyrics ("延后").
+    public func lyricOffset(for trackID: String?) -> TimeInterval {
+        guard let trackID else { return 0 }
+        return lyricOffsets[trackID] ?? 0
+    }
+
+    public func adjustLyricOffset(for trackID: String, delta: TimeInterval) {
+        let raw = (lyricOffsets[trackID] ?? 0) + delta
+        let clamped = min(max(raw, -10.0), 10.0)
+        let rounded = (clamped * 10.0).rounded() / 10.0
+        if abs(rounded) < 0.05 {
+            lyricOffsets.removeValue(forKey: trackID)
+        } else {
+            lyricOffsets[trackID] = rounded
+        }
+        cacheStore.saveLyricOffsets(lyricOffsets)
+        showToast("歌词时间微调：\(formattedLyricOffset(for: trackID))")
+    }
+
+    public func resetLyricOffset(for trackID: String) {
+        lyricOffsets.removeValue(forKey: trackID)
+        cacheStore.saveLyricOffsets(lyricOffsets)
+        showToast("歌词时间微调已恢复默认 (0.0s)")
+    }
+
+    public func formattedLyricOffset(for trackID: String?) -> String {
+        let value = lyricOffset(for: trackID)
+        if abs(value) < 0.05 {
+            return "0.0s"
+        }
+        return value > 0 ? String(format: "+%.1fs", value) : String(format: "%.1fs", value)
     }
 
     // MARK: - Lyrics Loading & Caching
@@ -492,10 +607,18 @@ public final class AppCoordinator {
             return
         }
 
+        if !forceReload, let diskCached = cacheStore.loadCachedLyrics(forTrackID: track.id) {
+            lyricsCache[track.id] = diskCached
+            isLoadingLyrics = false
+            activeLyricsDocument = diskCached
+            return
+        }
+
         if !forceReload, let embeddedPayload = track.lyrics {
             let parsed = LyricsParserService.parse(embeddedPayload)
             if !parsed.lines.isEmpty || parsed.kind == .instrumental {
                 lyricsCache[track.id] = parsed
+                cacheStore.saveLyrics(parsed, forTrackID: track.id)
                 isLoadingLyrics = false
                 activeLyricsDocument = parsed
                 return
@@ -512,6 +635,9 @@ public final class AppCoordinator {
                 guard !Task.isCancelled else { return }
                 let parsed = LyricsParserService.parse(payload)
                 self.lyricsCache[track.id] = parsed
+                if !parsed.lines.isEmpty || parsed.kind == .instrumental {
+                    self.cacheStore.saveLyrics(parsed, forTrackID: track.id)
+                }
                 if self.activeLyricsTrackID == track.id {
                     self.activeLyricsDocument = parsed
                     self.isLoadingLyrics = false
@@ -598,6 +724,8 @@ public final class AppCoordinator {
         await adapter.logout()
         authStatuses[platform] = .loggedOut
         lastAuthRefresh[platform] = Date()
+        cacheStore.clearPlatformCache(for: platform)
+        hydrateCachedPlaylistsForCurrentFilter()
         showToast("已退出 \(platform.displayName)")
     }
 
@@ -609,7 +737,13 @@ public final class AppCoordinator {
             throw PlaybackError.unsupportedSource("未注册 \(platform.displayName) 适配器")
         }
         try adapter.importManualCookie(rawCookie)
+        cacheStore.clearPlatformCache(for: platform)
         await refreshAuthStatus(for: platform)
+        if authStatuses[platform]?.isAuthenticated == true {
+            await refreshPlaylists(silent: true)
+        } else {
+            hydrateCachedPlaylistsForCurrentFilter()
+        }
         return authStatuses[platform] ?? .loggedOut
     }
 

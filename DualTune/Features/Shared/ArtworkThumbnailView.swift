@@ -10,15 +10,12 @@ struct ArtworkThumbnailView: View {
     var body: some View {
         Group {
             if let url {
-                AsyncImage(url: url, transaction: Transaction(animation: .easeInOut(duration: 0.22))) { phase in
-                    switch phase {
-                    case let .success(image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        placeholderView
-                    }
+                CachedAsyncImage(url: url) { image in
+                    image
+                        .resizable()
+                        .scaledToFill()
+                } placeholder: {
+                    placeholderView
                 }
             } else {
                 placeholderView

@@ -55,13 +55,12 @@ struct PlaylistsView: View {
             .task {
                 guard !hasLoadedOnce else { return }
                 hasLoadedOnce = true
-                if coordinator.playlists.isEmpty {
-                    await coordinator.refreshPlaylists()
-                }
+                await coordinator.refreshPlaylists(silent: !coordinator.playlists.isEmpty)
             }
             .onChange(of: coordinator.playlistFilter) { _, _ in
+                coordinator.hydrateCachedPlaylistsForCurrentFilter()
                 Task {
-                    await coordinator.refreshPlaylists()
+                    await coordinator.refreshPlaylists(silent: !coordinator.playlists.isEmpty)
                 }
             }
         }

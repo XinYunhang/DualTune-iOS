@@ -54,10 +54,23 @@ struct AppleMusicLyricsView: View {
         return coordinator.activeLyricsDocument
     }
 
+    private var currentTrackLyricOffset: TimeInterval {
+        coordinator.lyricOffset(for: snapshot.currentTrack?.id)
+    }
+
+    private var shouldAnimateLyricsClock: Bool {
+        audioEngine.isActivelyPlayingAudio && !isPausedForTransition
+    }
+
+    private func effectiveLyricTime() -> TimeInterval {
+        max(0, audioEngine.precisePlaybackTime(compensatingOutputLatency: true) + currentTrackLyricOffset)
+    }
+
     private var pollerKey: String {
         let trackID = snapshot.currentTrack?.id ?? "none"
         let lineCount = document?.lines.count ?? 0
-        return "\(trackID)|\(snapshot.isPlaying)|\(lineCount)|\(isPausedForTransition)"
+        let offsetTenths = Int((currentTrackLyricOffset * 10).rounded())
+        return "\(trackID)|\(audioEngine.isActivelyPlayingAudio)|\(lineCount)|\(isPausedForTransition)|\(offsetTenths)"
     }
 
     private var activeLineID: Int? {
@@ -89,8 +102,7 @@ struct AppleMusicLyricsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: pollerKey) {
             syncActivePositions()
-            guard snapshot.isPlaying,
-                  !isPausedForTransition,
+            guard shouldAnimateLyricsClock,
                   let lines = document?.lines,
                   !lines.isEmpty else {
                 return
@@ -116,7 +128,7 @@ struct AppleMusicLyricsView: View {
             return
         }
 
-        let liveTime = audioEngine.precisePlaybackTime()
+        let liveTime = effectiveLyricTime()
         let nextLine = computeActiveLineIndex(in: lines, at: liveTime)
         let nextBreathing = computeActiveBreathingIndex(in: lines, at: liveTime)
 
@@ -161,7 +173,8 @@ struct AppleMusicLyricsView: View {
                     if activeBreathingIndex == -1, let first = document.lines.first {
                         IntroBreathingDotsView(
                             audioEngine: audioEngine,
-                            isPaused: !snapshot.isPlaying || isPausedForTransition,
+                            isPaused: !shouldAnimateLyricsClock,
+                            lyricOffset: currentTrackLyricOffset,
                             gapStart: 0,
                             gapEnd: first.startTime - 0.25
                         )
@@ -177,7 +190,8 @@ struct AppleMusicLyricsView: View {
                             let prev = document.lines[index - 1]
                             IntroBreathingDotsView(
                                 audioEngine: audioEngine,
-                                isPaused: !snapshot.isPlaying || isPausedForTransition,
+                                isPaused: !shouldAnimateLyricsClock,
+                                lyricOffset: currentTrackLyricOffset,
                                 gapStart: prev.endTime,
                                 gapEnd: line.startTime - 0.25
                             )
@@ -262,7 +276,7 @@ struct AppleMusicLyricsView: View {
             isUserScrolling = false
             activeBreathingIndex = nil
             activeLineIndex = index
-            audioEngine.seek(to: line.startTime)
+            audioEngine.seek(to: max(0, line.startTime - currentTrackLyricOffset))
             withAnimation(.spring(response: 0.46, dampingFraction: 0.84)) {
                 proxy.scrollTo(line.id, anchor: .center)
             }
@@ -271,9 +285,9 @@ struct AppleMusicLyricsView: View {
                 Group {
                     if isActive {
                         // Performance isolation: 60fps TimelineView wraps ONLY the single active row
-                        // and reads AVPlayer's live hardware clock directly.
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !snapshot.isPlaying || isPausedForTransition)) { _ in
-                            let liveTime = audioEngine.precisePlaybackTime()
+                        // and pauses automatically whenever audio is buffering/waiting or paused.
+                        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateLyricsClock)) { _ in
+                            let liveTime = effectiveLyricTime()
                             WordTimedKaraokeLineView(
                                 line: line,
                                 time: liveTime,
@@ -422,12 +436,13 @@ struct AppleMusicLyricsView: View {
 private struct IntroBreathingDotsView: View {
     @ObservedObject var audioEngine: StreamAudioEngine
     let isPaused: Bool
+    let lyricOffset: TimeInterval
     let gapStart: TimeInterval
     let gapEnd: TimeInterval
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { _ in
-            let liveTime = audioEngine.precisePlaybackTime()
+            let liveTime = max(0, audioEngine.precisePlaybackTime(compensatingOutputLatency: true) + lyricOffset)
             let span = max(gapEnd - gapStart, 0.5)
             let progress = min(max(0, (liveTime - gapStart) / span), 1.0)
             let breath = 0.5 + 0.5 * sin(liveTime * 3.0)

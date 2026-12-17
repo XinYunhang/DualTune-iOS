@@ -55,7 +55,7 @@ public enum LyricKind: String, Codable, Sendable {
 }
 
 /// Parsed and translation-aligned lyrics document ready for rendering.
-public struct ParsedLyricsDocument: Hashable, Sendable {
+public struct ParsedLyricsDocument: Hashable, Codable, Sendable {
     public let lines: [TimedLyricLine]
     public let kind: LyricKind
     public let hasTranslation: Bool

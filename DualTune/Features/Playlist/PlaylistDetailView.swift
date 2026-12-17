@@ -46,7 +46,7 @@ struct PlaylistDetailView: View {
                 }
                 .listStyle(.plain)
                 .refreshable {
-                    await loadTracks()
+                    await loadTracks(silent: false)
                 }
             }
         }
@@ -54,7 +54,10 @@ struct PlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .task {
-            await loadTracks()
+            if tracks.isEmpty, let cached = coordinator.cachedTracks(for: playlist), !cached.isEmpty {
+                tracks = cached
+            }
+            await loadTracks(silent: !tracks.isEmpty)
         }
     }
 
@@ -174,15 +177,29 @@ struct PlaylistDetailView: View {
         }
     }
 
-    private func loadTracks() async {
-        isLoading = true
+    private func loadTracks(silent: Bool) async {
+        let shouldShowSpinner = !silent || tracks.isEmpty
+        if shouldShowSpinner {
+            isLoading = true
+        }
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if shouldShowSpinner {
+                isLoading = false
+            }
+        }
 
         do {
-            tracks = try await coordinator.fetchTracks(for: playlist)
+            let fresh = try await coordinator.fetchTracks(for: playlist)
+            if fresh != tracks {
+                tracks = fresh
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            if tracks.isEmpty {
+                errorMessage = error.localizedDescription
+            } else if !silent {
+                coordinator.showToast("刷新失败：\(error.localizedDescription)")
+            }
         }
     }
 }

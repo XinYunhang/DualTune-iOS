@@ -351,6 +351,65 @@ struct FullScreenPlayerView: View {
                 Label("播放模式（\(snapshot.queueMode.displayName)）", systemImage: queueModeIcon(snapshot.queueMode))
             }
 
+            Menu {
+                let trackID = snapshot.currentTrack?.id
+                let currentOffset = coordinator.lyricOffset(for: trackID)
+
+                Button {
+                    if let trackID {
+                        coordinator.adjustLyricOffset(for: trackID, delta: 0.5)
+                    }
+                } label: {
+                    Label("提前 0.5s", systemImage: "backward.end")
+                }
+                .disabled(trackID == nil)
+
+                Button {
+                    if let trackID {
+                        coordinator.adjustLyricOffset(for: trackID, delta: 0.2)
+                    }
+                } label: {
+                    Label("提前 0.2s", systemImage: "gobackward")
+                }
+                .disabled(trackID == nil)
+
+                Button {
+                    if let trackID {
+                        coordinator.resetLyricOffset(for: trackID)
+                    }
+                } label: {
+                    if abs(currentOffset) < 0.05 {
+                        Label("恢复默认 (0.0s)", systemImage: "checkmark")
+                    } else {
+                        Text("恢复默认 (0.0s)")
+                    }
+                }
+                .disabled(trackID == nil)
+
+                Button {
+                    if let trackID {
+                        coordinator.adjustLyricOffset(for: trackID, delta: -0.2)
+                    }
+                } label: {
+                    Label("延后 0.2s", systemImage: "goforward")
+                }
+                .disabled(trackID == nil)
+
+                Button {
+                    if let trackID {
+                        coordinator.adjustLyricOffset(for: trackID, delta: -0.5)
+                    }
+                } label: {
+                    Label("延后 0.5s", systemImage: "forward.end")
+                }
+                .disabled(trackID == nil)
+            } label: {
+                Label(
+                    "歌词时间微调（\(coordinator.formattedLyricOffset(for: snapshot.currentTrack?.id))）",
+                    systemImage: "clock.arrow.2.circlepath"
+                )
+            }
+
             Divider()
 
             Button {

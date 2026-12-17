@@ -27,15 +27,12 @@ struct AvatarButtonView: View {
     @ViewBuilder
     private var avatarContent: some View {
         if let avatarURL = account?.avatarURL {
-            AsyncImage(url: avatarURL) { phase in
-                switch phase {
-                case let .success(image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                default:
-                    initialOrIconView
-                }
+            CachedAsyncImage(url: avatarURL) { image in
+                image
+                    .resizable()
+                    .scaledToFill()
+            } placeholder: {
+                initialOrIconView
             }
         } else {
             initialOrIconView

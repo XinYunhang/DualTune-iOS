@@ -155,6 +155,8 @@ public final class MusicSourceHub: MusicSourceAggregating, Sendable {
             }
         }
 
+        merged = deduplicatePlaylists(merged)
+
         merged.sort { lhs, rhs in
             if lhs.isLikedPlaylist != rhs.isLikedPlaylist {
                 return lhs.isLikedPlaylist
@@ -166,6 +168,58 @@ public final class MusicSourceHub: MusicSourceAggregating, Sendable {
             playlists: merged,
             platformErrors: errorsByPlatform
         )
+    }
+
+    private func deduplicatePlaylists(_ items: [Playlist]) -> [Playlist] {
+        var byID: [String: Playlist] = [:]
+        var orderedIDs: [String] = []
+        for item in items {
+            if let existing = byID[item.id] {
+                if item.trackCount > existing.trackCount {
+                    byID[item.id] = item
+                }
+            } else {
+                byID[item.id] = item
+                orderedIDs.append(item.id)
+            }
+        }
+
+        let uniqueByID = orderedIDs.compactMap { byID[$0] }
+        var bestLikedByPlatform: [MusicPlatform: Playlist] = [:]
+
+        func isLikedCandidate(_ p: Playlist) -> Bool {
+            if p.isLikedPlaylist { return true }
+            let trimmed = p.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed == "我喜欢" || trimmed == "我喜欢的音乐" || trimmed.hasSuffix("喜欢的音乐")
+        }
+
+        for item in uniqueByID where isLikedCandidate(item) {
+            if let current = bestLikedByPlatform[item.platform] {
+                let itemPositive = item.trackCount > 0 ? 1 : 0
+                let currentPositive = current.trackCount > 0 ? 1 : 0
+                if itemPositive > currentPositive ||
+                    (itemPositive == currentPositive && item.trackCount > current.trackCount) {
+                    bestLikedByPlatform[item.platform] = item
+                }
+            } else {
+                bestLikedByPlatform[item.platform] = item
+            }
+        }
+
+        var emittedLikedPlatforms: Set<MusicPlatform> = []
+        var result: [Playlist] = []
+        for item in uniqueByID {
+            if isLikedCandidate(item) {
+                if !emittedLikedPlatforms.contains(item.platform),
+                   let winner = bestLikedByPlatform[item.platform] {
+                    emittedLikedPlatforms.insert(item.platform)
+                    result.append(winner)
+                }
+            } else {
+                result.append(item)
+            }
+        }
+        return result
     }
 
     public func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track] {

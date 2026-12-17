@@ -10,11 +10,11 @@ struct FluidArtworkBackgroundView: View {
     @State private var palette: [Color] = Self.defaultPalette
 
     private static let defaultPalette: [Color] = [
-        Color(red: 0.14, green: 0.10, blue: 0.24),
-        Color(red: 0.24, green: 0.12, blue: 0.30),
-        Color(red: 0.08, green: 0.12, blue: 0.22),
-        Color(red: 0.18, green: 0.16, blue: 0.36),
-        Color(red: 0.10, green: 0.09, blue: 0.18)
+        Color(red: 0.22, green: 0.14, blue: 0.36),
+        Color(red: 0.34, green: 0.16, blue: 0.42),
+        Color(red: 0.12, green: 0.19, blue: 0.34),
+        Color(red: 0.26, green: 0.22, blue: 0.48),
+        Color(red: 0.16, green: 0.14, blue: 0.28)
     ]
 
     var body: some View {
@@ -53,12 +53,12 @@ struct FluidArtworkBackgroundView: View {
                     smoothsColors: true
                 )
 
-                // Dark vignette scrim keeps white controls and lyrics legible across bright covers.
+                // Gentle vignette preserves vivid fluid artwork tones while keeping white text legible.
                 LinearGradient(
                     colors: [
-                        Color.black.opacity(0.28),
-                        Color.black.opacity(0.18),
-                        Color.black.opacity(0.46)
+                        Color.black.opacity(0.16),
+                        Color.black.opacity(0.08),
+                        Color.black.opacity(0.28)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -190,9 +190,9 @@ private final class ArtworkPaletteCache {
             var a: CGFloat = 0
             uiColor.getHue(&h, saturation: &s, brightness: &br, alpha: &a)
 
-            // Boost color richness slightly and cap brightness to preserve white foreground contrast.
-            let tunedSat = min(max(s * 1.25, 0.28), 0.85)
-            let tunedBright = min(max(br * 0.72, 0.16), 0.56)
+            // Preserve vibrant fluid color transparency while capping highlights for white foreground legibility.
+            let tunedSat = min(max(s * 1.25, 0.32), 0.88)
+            let tunedBright = min(max(br * 0.84, 0.22), 0.64)
             results.append(Color(hue: Double(h), saturation: Double(tunedSat), brightness: Double(tunedBright)))
         }
 

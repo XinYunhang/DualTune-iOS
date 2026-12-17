@@ -790,15 +790,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             throw PlaybackError.notAuthenticated(platform: .qq)
         }
 
-        var collected: [Playlist] = []
-        var seenIDs: Set<String> = []
-
-        func appendUnique(_ playlist: Playlist) {
-            if !seenIDs.contains(playlist.id) {
-                seenIDs.insert(playlist.id)
-                collected.append(playlist)
-            }
-        }
+        var rawCollected: [Playlist] = []
 
         // 1. Primary `musicu.fcg`: `music.musicasset.PlaylistBaseRead.GetPlaylistByUin`
         do {
@@ -818,7 +810,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
 
             for item in list {
                 if let parsed = parseMusicuPlaylistItem(item, defaultCreator: "") {
-                    appendUnique(parsed)
+                    rawCollected.append(parsed)
                 }
             }
         } catch {
@@ -856,7 +848,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                         let count = intValue(entry["num0"]) ?? 0
                         let cover = secureURL(from: entry["picurl"] as? String)
                         let rawId = idNum > 0 ? "\(idNum)" : "201"
-                        appendUnique(
+                        rawCollected.append(
                             Playlist(
                                 platform: .qq,
                                 rawId: rawId,
@@ -883,7 +875,7 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                         let trackCount = extractCountFromSubtitle(entry["subtitle"] as? String)
                             ?? intValue(entry["song_cnt"])
                             ?? 0
-                        appendUnique(
+                        rawCollected.append(
                             Playlist(
                                 platform: .qq,
                                 rawId: dissid,
@@ -900,8 +892,10 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             }
         }
 
-        // Guarantee "我喜欢" (dirid=201) entry exists when logged in even if homepage omitted it.
-        if !collected.contains(where: \.isLikedPlaylist) {
+        var collected = deduplicateQQPlaylists(rawCollected)
+
+        // Guarantee "我喜欢" (dirid=201) entry exists when logged in even if all endpoints omitted it.
+        if !collected.contains(where: { isQQLikedPlaylist($0) }) {
             collected.insert(
                 Playlist(
                     platform: .qq,
@@ -915,13 +909,6 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
                 ),
                 at: 0
             )
-        } else {
-            collected.sort { lhs, rhs in
-                if lhs.isLikedPlaylist != rhs.isLikedPlaylist {
-                    return lhs.isLikedPlaylist
-                }
-                return false
-            }
         }
 
         logger.info(
@@ -930,6 +917,62 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
             metadata: ["count": "\(collected.count)"]
         )
         return collected
+    }
+
+    private func isQQLikedPlaylist(_ playlist: Playlist) -> Bool {
+        if playlist.isLikedPlaylist { return true }
+        let trimmed = playlist.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "我喜欢" || trimmed == "我喜欢的音乐" || trimmed.hasSuffix("喜欢的音乐")
+    }
+
+    private func deduplicateQQPlaylists(_ items: [Playlist]) -> [Playlist] {
+        // 1. Merge exact ID duplicates keeping the richer metadata / higher trackCount entry.
+        var byID: [String: Playlist] = [:]
+        var orderedIDs: [String] = []
+        for item in items {
+            if let existing = byID[item.id] {
+                if item.trackCount > existing.trackCount ||
+                    (item.trackCount == existing.trackCount && existing.coverURL == nil && item.coverURL != nil) {
+                    byID[item.id] = item
+                }
+            } else {
+                byID[item.id] = item
+                orderedIDs.append(item.id)
+            }
+        }
+
+        let uniqueByID = orderedIDs.compactMap { byID[$0] }
+        let likedCandidates = uniqueByID.filter { isQQLikedPlaylist($0) }
+        let nonLiked = uniqueByID.filter { !isQQLikedPlaylist($0) }
+
+        guard let winningLiked = likedCandidates.max(by: { lhs, rhs in
+            let lhsHasTracks = lhs.trackCount > 0 ? 1 : 0
+            let rhsHasTracks = rhs.trackCount > 0 ? 1 : 0
+            if lhsHasTracks != rhsHasTracks { return lhsHasTracks < rhsHasTracks }
+            if lhs.trackCount != rhs.trackCount { return lhs.trackCount < rhs.trackCount }
+            let lhsFlag = lhs.isLikedPlaylist ? 1 : 0
+            let rhsFlag = rhs.isLikedPlaylist ? 1 : 0
+            if lhsFlag != rhsFlag { return lhsFlag < rhsFlag }
+            let lhsCover = lhs.coverURL != nil ? 1 : 0
+            let rhsCover = rhs.coverURL != nil ? 1 : 0
+            return lhsCover < rhsCover
+        }) else {
+            return nonLiked
+        }
+
+        // Ensure winning liked entry carries `isLikedPlaylist = true` cleanly.
+        let normalizedWinner = Playlist(
+            platform: winningLiked.platform,
+            rawId: winningLiked.rawId,
+            title: winningLiked.title,
+            coverURL: winningLiked.coverURL,
+            trackCount: winningLiked.trackCount,
+            creatorName: winningLiked.creatorName,
+            isLikedPlaylist: true,
+            adapterOpaqueMeta: winningLiked.adapterOpaqueMeta
+        )
+
+        return [normalizedWinner] + nonLiked
     }
 
     public func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track] {

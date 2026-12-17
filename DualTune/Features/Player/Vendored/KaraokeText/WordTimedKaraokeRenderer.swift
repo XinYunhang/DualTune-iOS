@@ -201,7 +201,7 @@ struct WordTimedKaraokeLineView: View {
     var body: some View {
         if let words = line.words, !words.isEmpty {
             taggedText(words: words)
-                .font(.system(size: 28, weight: .bold))
+                .font(.system(size: 29, weight: .bold))
                 .multilineTextAlignment(.leading)
                 .textRenderer(
                     WordTimedKaraokeRenderer(
@@ -213,7 +213,7 @@ struct WordTimedKaraokeLineView: View {
                 )
         } else {
             Text(line.text)
-                .font(.system(size: 28, weight: .bold))
+                .font(.system(size: 29, weight: .bold))
                 .multilineTextAlignment(.leading)
                 .karaoke(
                     time: time,

@@ -6,16 +6,17 @@ private enum PlayerDisplayMode: Equatable, Sendable {
     case queue
 }
 
-/// 1:1 Apple Music-inspired full-screen player presented via `.fullScreenCover`,
-/// featuring vertical pull-to-dismiss, tight-radius album artwork, `···` quality/timer menu,
-/// thumbless flat seek & system volume bars, live AirPlay route label, KaraokeText lyrics,
-/// and integrated queue drawer.
+/// 1:1 Apple Music-inspired full-screen player overlay hosted in `RootTabView`'s top `ZStack`.
+/// Features zero-black-bar safe-area bleed, interactive pull-to-dismiss revealing the live underlying app,
+/// `@Namespace` matched-geometry artwork morphing into Lyrics view, and a persistent bottom control deck.
 struct FullScreenPlayerView: View {
     @Bindable var coordinator: AppCoordinator
     @ObservedObject var audioEngine: StreamAudioEngine
     @ObservedObject var sleepTimer: SleepTimerManager
-    @Environment(\.dismiss) private var dismiss
+    @Binding var dismissDragOffsetY: CGFloat
+    let onDismiss: () -> Void
 
+    @Namespace private var playerNamespace
     @StateObject private var volumeController = SystemVolumeController()
 
     @State private var displayMode: PlayerDisplayMode = .nowPlaying
@@ -28,10 +29,10 @@ struct FullScreenPlayerView: View {
     @State private var isShowingDiagnosticsSheet = false
     @State private var customMinutesDraft: Int = 25
 
-    @State private var dismissDragOffsetY: CGFloat = 0
     @State private var transportHapticTrigger: Int = 0
     @State private var modeHapticTrigger: Int = 0
     @State private var favoriteHapticTrigger: Int = 0
+    @State private var translationHapticTrigger: Int = 0
 
     private var snapshot: PlaybackSnapshot {
         audioEngine.snapshot
@@ -60,6 +61,14 @@ struct FullScreenPlayerView: View {
         snapshot.currentStream?.isTrial == true || snapshot.currentTrack?.isTrial == true
     }
 
+    private var activeLyricsHasTranslation: Bool {
+        guard let currentID = snapshot.currentTrack?.id,
+              coordinator.activeLyricsTrackID == currentID else {
+            return false
+        }
+        return coordinator.activeLyricsDocument?.hasTranslation == true
+    }
+
     var body: some View {
         ZStack {
             FluidArtworkBackgroundView(artworkURL: snapshot.currentTrack?.coverURL)
@@ -72,27 +81,33 @@ struct FullScreenPlayerView: View {
                 Group {
                     switch displayMode {
                     case .nowPlaying:
-                        nowPlayingStage
+                        nowPlayingUpperStage
                             .gesture(pullToDismissGesture)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     case .lyrics:
-                        AppleMusicLyricsView(
-                            coordinator: coordinator,
-                            audioEngine: audioEngine
-                        ) {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
-                                displayMode = .nowPlaying
-                            }
-                        }
+                        lyricsUpperStage
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     case .queue:
                         queueStage
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                if displayMode == .lyrics && activeLyricsHasTranslation {
+                    floatingTranslationBar
+                        .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                }
+
+                if displayMode != .queue {
+                    persistentControlDeck
+                        .transition(.opacity)
+                }
+
                 bottomModeBar
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 14)
+            .padding(.bottom, 12)
         }
         .overlay {
             HiddenMPVolumeView(controller: volumeController)
@@ -102,7 +117,6 @@ struct FullScreenPlayerView: View {
         }
         .preferredColorScheme(.dark)
         .clippedIfDragging(radius: dismissDragOffsetY > 0 ? min(dismissDragOffsetY / 4, 38) : 0)
-        .scaleEffect(1.0 - min(dismissDragOffsetY / 2400, 0.045))
         .offset(y: dismissDragOffsetY)
         .task(id: snapshot.currentTrack?.id) {
             coordinator.loadLyricsIfNeeded(for: snapshot.currentTrack)
@@ -129,7 +143,7 @@ struct FullScreenPlayerView: View {
     // MARK: - Pull-to-Dismiss Gesture
 
     private var pullToDismissGesture: some Gesture {
-        DragGesture(minimumDistance: 20, coordinateSpace: .global)
+        DragGesture(minimumDistance: 18, coordinateSpace: .global)
             .onChanged { value in
                 guard !isDraggingSlider, !volumeController.isUserDragging else { return }
                 let dy = value.translation.height
@@ -141,12 +155,9 @@ struct FullScreenPlayerView: View {
                 guard dismissDragOffsetY > 0 else { return }
                 let shouldDismiss = dismissDragOffsetY > 110 || value.predictedEndTranslation.height > 210
                 if shouldDismiss {
-                    withAnimation(.easeOut(duration: 0.20)) {
-                        dismissDragOffsetY = 420
-                    }
-                    dismiss()
+                    onDismiss()
                 } else {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
                         dismissDragOffsetY = 0
                     }
                 }
@@ -175,16 +186,16 @@ struct FullScreenPlayerView: View {
                 .foregroundStyle(Color.white.opacity(0.55))
             }
         }
-        .padding(.top, 10)
-        .padding(.bottom, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
         .contentShape(Rectangle())
     }
 
-    // MARK: - Mode 1: Now Playing Stage
+    // MARK: - Mode 1: Now Playing Upper Stage
 
-    private var nowPlayingStage: some View {
+    private var nowPlayingUpperStage: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             ArtworkThumbnailView(
                 url: snapshot.currentTrack?.coverURL,
@@ -192,35 +203,25 @@ struct FullScreenPlayerView: View {
                 fallbackSymbol: "music.note",
                 fallbackAccent: Color.white
             )
+            .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace)
             .aspectRatio(1, contentMode: .fit)
             .frame(maxWidth: .infinity, maxHeight: 356)
             .shadow(
-                color: Color.black.opacity(snapshot.isPlaying ? 0.46 : 0.24),
-                radius: snapshot.isPlaying ? 28 : 14,
+                color: Color.black.opacity(snapshot.isPlaying ? 0.44 : 0.22),
+                radius: snapshot.isPlaying ? 26 : 12,
                 x: 0,
-                y: snapshot.isPlaying ? 16 : 8
+                y: snapshot.isPlaying ? 15 : 7
             )
             .scaleEffect(snapshot.isPlaying ? 1.0 : 0.83)
             .animation(.spring(response: 0.45, dampingFraction: 0.78), value: snapshot.isPlaying)
 
-            Spacer(minLength: 18)
+            Spacer(minLength: 16)
 
             trackMetaRow
             inlineNoticeSection
                 .padding(.top, 6)
-
-            progressSection
-                .padding(.top, 14)
-
-            Spacer(minLength: 14)
-
-            transportSection
-
-            Spacer(minLength: 16)
-
-            volumeSection
-                .padding(.bottom, 16)
         }
+        .padding(.bottom, 12)
     }
 
     private var trackMetaRow: some View {
@@ -238,29 +239,33 @@ struct FullScreenPlayerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 12) {
-                let currentTrack = snapshot.currentTrack
-                let isFav = currentTrack.map { coordinator.isFavorite($0) } ?? false
+            rightActionButtons
+        }
+    }
 
-                Button {
-                    guard let currentTrack else { return }
-                    favoriteHapticTrigger += 1
-                    coordinator.toggleFavorite(currentTrack)
-                } label: {
-                    Image(systemName: isFav ? "star.fill" : "star")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isFav ? Color.yellow : Color.white.opacity(0.88))
-                        .frame(width: 30, height: 30)
-                        .background(Color.white.opacity(0.14))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(currentTrack == nil)
-                .sensoryFeedback(.impact(weight: .light), trigger: favoriteHapticTrigger)
-                .accessibilityLabel(isFav ? "取消收藏" : "收藏歌曲")
+    private var rightActionButtons: some View {
+        HStack(spacing: 12) {
+            let currentTrack = snapshot.currentTrack
+            let isFav = currentTrack.map { coordinator.isFavorite($0) } ?? false
 
-                moreOptionsMenu
+            Button {
+                guard let currentTrack else { return }
+                favoriteHapticTrigger += 1
+                coordinator.toggleFavorite(currentTrack)
+            } label: {
+                Image(systemName: isFav ? "star.fill" : "star")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isFav ? Color.yellow : Color.white.opacity(0.88))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.14))
+                    .clipShape(Circle())
             }
+            .buttonStyle(SpringControlPressStyle())
+            .disabled(currentTrack == nil)
+            .sensoryFeedback(.impact(weight: .light), trigger: favoriteHapticTrigger)
+            .accessibilityLabel(isFav ? "取消收藏" : "收藏歌曲")
+
+            moreOptionsMenu
         }
     }
 
@@ -376,6 +381,109 @@ struct FullScreenPlayerView: View {
         }
     }
 
+    // MARK: - Mode 2: Lyrics Upper Stage (Matched Artwork + Right Buttons + Scrollable Lyrics)
+
+    private var lyricsUpperStage: some View {
+        VStack(spacing: 8) {
+            lyricsTopCompactHeader
+                .gesture(pullToDismissGesture)
+
+            AppleMusicLyricsView(
+                coordinator: coordinator,
+                audioEngine: audioEngine
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var lyricsTopCompactHeader: some View {
+        HStack(spacing: 12) {
+            Button {
+                withAnimation(.spring(response: 0.44, dampingFraction: 0.85)) {
+                    displayMode = .nowPlaying
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    ArtworkThumbnailView(
+                        url: snapshot.currentTrack?.coverURL,
+                        cornerRadius: 8,
+                        fallbackSymbol: "music.note",
+                        fallbackAccent: Color.white
+                    )
+                    .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace)
+                    .frame(width: 50, height: 50)
+                    .shadow(color: Color.black.opacity(0.28), radius: 8, x: 0, y: 4)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(snapshot.currentTrack?.title ?? "未在播放")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+
+                        Text(snapshot.currentTrack?.artistDisplay ?? "-")
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SpringControlPressStyle())
+            .accessibilityLabel("返回专辑封面")
+
+            rightActionButtons
+        }
+        .padding(.bottom, 4)
+    }
+
+    private var floatingTranslationBar: some View {
+        HStack {
+            Button {
+                translationHapticTrigger += 1
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                    coordinator.showLyricTranslation.toggle()
+                }
+            } label: {
+                Group {
+                    if coordinator.showLyricTranslation {
+                        Text("译")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Color.black)
+                            .frame(width: 36, height: 36)
+                            .background(Color.white)
+                            .clipShape(Circle())
+                    } else {
+                        Text("译")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 36, height: 36)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    }
+                }
+            }
+            .buttonStyle(SpringControlPressStyle())
+            .sensoryFeedback(.impact(weight: .light), trigger: translationHapticTrigger)
+            .accessibilityLabel(coordinator.showLyricTranslation ? "隐藏歌词翻译" : "显示歌词翻译")
+
+            Spacer()
+        }
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Persistent Bottom Control Deck (Shared by Now Playing & Lyrics)
+
+    private var persistentControlDeck: some View {
+        VStack(spacing: 0) {
+            progressSection
+            transportSection
+                .padding(.top, 16)
+            volumeSection
+                .padding(.top, 16)
+                .padding(.bottom, 12)
+        }
+    }
+
     private var progressSection: some View {
         VStack(spacing: 4) {
             FlatCapsuleSlider(
@@ -467,6 +575,7 @@ struct FullScreenPlayerView: View {
                     .foregroundStyle(snapshot.queue.isEmpty ? Color.white.opacity(0.35) : Color.white)
                     .frame(width: 48, height: 48)
             }
+            .buttonStyle(SpringControlPressStyle())
             .disabled(snapshot.queue.isEmpty)
 
             Button {
@@ -484,6 +593,7 @@ struct FullScreenPlayerView: View {
                         .frame(width: 60, height: 60)
                 }
             }
+            .buttonStyle(SpringControlPressStyle())
             .disabled(snapshot.currentTrack == nil && snapshot.queue.isEmpty)
 
             Button {
@@ -495,9 +605,9 @@ struct FullScreenPlayerView: View {
                     .foregroundStyle(snapshot.queue.isEmpty ? Color.white.opacity(0.35) : Color.white)
                     .frame(width: 48, height: 48)
             }
+            .buttonStyle(SpringControlPressStyle())
             .disabled(snapshot.queue.isEmpty)
         }
-        .buttonStyle(.plain)
         .sensoryFeedback(.impact(weight: .medium), trigger: transportHapticTrigger)
     }
 
@@ -528,7 +638,8 @@ struct FullScreenPlayerView: View {
 
     private var queueStage: some View {
         VStack(alignment: .leading, spacing: 14) {
-            compactTrackHeader
+            queueCompactHeader
+                .gesture(pullToDismissGesture)
 
             HStack(spacing: 8) {
                 Text("待播清单（\(snapshot.queue.count)）")
@@ -550,7 +661,7 @@ struct FullScreenPlayerView: View {
                             .background(isSelected ? Color.white : Color.white.opacity(0.14))
                             .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SpringControlPressStyle())
                     .accessibilityLabel(mode.displayName)
                 }
 
@@ -566,7 +677,7 @@ struct FullScreenPlayerView: View {
                             .background(Color.white.opacity(0.14))
                             .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SpringControlPressStyle())
                 }
             }
 
@@ -643,15 +754,15 @@ struct FullScreenPlayerView: View {
         .buttonStyle(.plain)
     }
 
-    private var compactTrackHeader: some View {
+    private var queueCompactHeader: some View {
         HStack(spacing: 12) {
             ArtworkThumbnailView(
                 url: snapshot.currentTrack?.coverURL,
-                cornerRadius: 10,
+                cornerRadius: 8,
                 fallbackSymbol: "music.note",
                 fallbackAccent: Color.white
             )
-            .frame(width: 48, height: 48)
+            .frame(width: 50, height: 50)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(snapshot.currentTrack?.title ?? "未在播放")
@@ -677,7 +788,7 @@ struct FullScreenPlayerView: View {
                     .background(Color.white.opacity(0.14))
                     .clipShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SpringControlPressStyle())
             .disabled(snapshot.currentTrack == nil && snapshot.queue.isEmpty)
         }
         .padding(.top, 4)
@@ -689,7 +800,7 @@ struct FullScreenPlayerView: View {
         HStack(alignment: .top, spacing: 0) {
             modeToggleButton(
                 mode: .lyrics,
-                icon: displayMode == .lyrics ? "quote.bubble.fill" : "quote.bubble",
+                icon: "quote.bubble",
                 label: "歌词"
             )
 
@@ -709,17 +820,24 @@ struct FullScreenPlayerView: View {
         let isActive = displayMode == mode
         return Button {
             modeHapticTrigger += 1
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.85)) {
                 displayMode = (displayMode == mode) ? .nowPlaying : mode
             }
         } label: {
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.70))
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
+            ZStack {
+                if isActive {
+                    Circle()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(width: 36, height: 36)
+                }
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.72))
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SpringControlPressStyle())
         .sensoryFeedback(.impact(weight: .light), trigger: modeHapticTrigger)
         .accessibilityLabel(label)
     }
@@ -741,6 +859,14 @@ struct FullScreenPlayerView: View {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
         let total = Int(seconds.rounded(.down))
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct SpringControlPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.spring(response: 0.30, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
 

@@ -6,13 +6,6 @@ private enum PlayerDisplayMode: Equatable, Sendable {
     case queue
 }
 
-private struct ParsedLRCLine: Identifiable, Hashable, Sendable {
-    let id: Int
-    let startTime: TimeInterval
-    let endTime: TimeInterval
-    let text: String
-}
-
 /// 1:1 Apple Music-inspired full-screen player presented via `.fullScreenCover`,
 /// featuring vertical pull-to-dismiss, tight-radius album artwork, `···` quality/timer menu,
 /// thumbless flat seek & system volume bars, live AirPlay route label, KaraokeText lyrics,
@@ -34,7 +27,6 @@ struct FullScreenPlayerView: View {
     @State private var isShowingCustomTimerSheet = false
     @State private var isShowingDiagnosticsSheet = false
     @State private var customMinutesDraft: Int = 25
-    @State private var isPreviewingKaraokeDemo = false
 
     @State private var dismissDragOffsetY: CGFloat = 0
     @State private var transportHapticTrigger: Int = 0
@@ -68,14 +60,10 @@ struct FullScreenPlayerView: View {
         snapshot.currentStream?.isTrial == true || snapshot.currentTrack?.isTrial == true
     }
 
-    private var parsedLyrics: [ParsedLRCLine] {
-        Self.parseLRC(snapshot.currentTrack?.lyrics?.originalLRC, totalDuration: totalDuration)
-    }
-
     var body: some View {
         ZStack {
             FluidArtworkBackgroundView(artworkURL: snapshot.currentTrack?.coverURL)
-                .ignoresSafeArea()
+                .ignoresSafeArea(.all)
 
             VStack(spacing: 0) {
                 topHandleBar
@@ -87,7 +75,14 @@ struct FullScreenPlayerView: View {
                         nowPlayingStage
                             .gesture(pullToDismissGesture)
                     case .lyrics:
-                        lyricsStage
+                        AppleMusicLyricsView(
+                            coordinator: coordinator,
+                            audioEngine: audioEngine
+                        ) {
+                            withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
+                                displayMode = .nowPlaying
+                            }
+                        }
                     case .queue:
                         queueStage
                     }
@@ -99,11 +94,19 @@ struct FullScreenPlayerView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 14)
         }
-        .background(HiddenMPVolumeView(controller: volumeController))
+        .overlay {
+            HiddenMPVolumeView(controller: volumeController)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .opacity(0.001)
+        }
         .preferredColorScheme(.dark)
-        .clipShape(RoundedRectangle(cornerRadius: min(dismissDragOffsetY / 4, 38), style: .continuous))
+        .clippedIfDragging(radius: dismissDragOffsetY > 0 ? min(dismissDragOffsetY / 4, 38) : 0)
         .scaleEffect(1.0 - min(dismissDragOffsetY / 2400, 0.045))
         .offset(y: dismissDragOffsetY)
+        .task(id: snapshot.currentTrack?.id) {
+            coordinator.loadLyricsIfNeeded(for: snapshot.currentTrack)
+        }
         .sheet(isPresented: $isShowingCustomTimerSheet) {
             CustomSleepTimerSheet(initialMinutes: customMinutesDraft) { selectedMinutes in
                 customMinutesDraft = selectedMinutes
@@ -521,141 +524,6 @@ struct FullScreenPlayerView: View {
         }
     }
 
-    // MARK: - Mode 2: Lyrics Stage (Vendored KaraokeText)
-
-    private var lyricsStage: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            compactTrackHeader
-
-            if parsedLyrics.isEmpty {
-                VStack(spacing: 18) {
-                    Spacer()
-
-                    if isPreviewingKaraokeDemo {
-                        VStack(alignment: .leading, spacing: 16) {
-                            Text("逐字扫光动效预览")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.white.opacity(0.6))
-
-                            Text("霓虹灯下听着最熟悉的旋律")
-                                .font(.title2.weight(.bold))
-                                .karaokeLoop(
-                                    start: 0.3,
-                                    end: 2.6,
-                                    loop: 3.4,
-                                    configuration: KaraokeConfiguration(
-                                        dimColor: .white.opacity(0.38),
-                                        litColor: .white,
-                                        glowColor: .white
-                                    )
-                                )
-
-                            Text("Music carries the moments words leave behind")
-                                .font(.title3.weight(.bold))
-                                .karaokeLoop(
-                                    start: 0.2,
-                                    end: 2.8,
-                                    loop: 3.6,
-                                    configuration: KaraokeConfiguration(
-                                        dimColor: .white.opacity(0.35),
-                                        litColor: .white,
-                                        glowColor: .white
-                                    )
-                                )
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        Image(systemName: "quote.bubble")
-                            .font(.system(size: 38, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.45))
-
-                        Text("暂无歌词")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Color.white)
-
-                        Text("逐字歌词（YRC / QRC）接口将在下一阶段接入")
-                            .font(.subheadline)
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .multilineTextAlignment(.center)
-                    }
-
-                    Button {
-                        isPreviewingKaraokeDemo.toggle()
-                    } label: {
-                        Text(isPreviewingKaraokeDemo ? "返回歌词占位态" : "预览逐字动效")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(0.14))
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 20) {
-                            ForEach(parsedLyrics) { line in
-                                let isActive = displayedTime >= line.startTime && displayedTime < line.endTime
-                                let isPast = displayedTime >= line.endTime
-                                lyricLineRow(line: line, isActive: isActive, isPast: isPast)
-                                    .id(line.id)
-                            }
-                        }
-                        .padding(.vertical, 24)
-                    }
-                    .onChange(of: activeLyricLineID) { _, newID in
-                        guard let newID else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var activeLyricLineID: Int? {
-        parsedLyrics.last(where: { displayedTime >= $0.startTime })?.id
-    }
-
-    @ViewBuilder
-    private func lyricLineRow(line: ParsedLRCLine, isActive: Bool, isPast: Bool) -> some View {
-        Button {
-            Task {
-                await coordinator.seek(to: line.startTime)
-            }
-        } label: {
-            if isActive {
-                Text(line.text)
-                    .font(.title2.weight(.bold))
-                    .multilineTextAlignment(.leading)
-                    .karaoke(
-                        time: displayedTime,
-                        start: line.startTime,
-                        end: line.endTime,
-                        configuration: KaraokeConfiguration(
-                            dimColor: .white.opacity(0.42),
-                            litColor: .white,
-                            glowColor: .white
-                        )
-                    )
-            } else {
-                Text(line.text)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(isPast ? Color.white.opacity(0.48) : Color.white.opacity(0.32))
-                    .multilineTextAlignment(.leading)
-                    .blur(radius: isPast ? 0 : 0.4)
-            }
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     // MARK: - Mode 3: Queue Drawer Stage
 
     private var queueStage: some View {
@@ -874,44 +742,6 @@ struct FullScreenPlayerView: View {
         let total = Int(seconds.rounded(.down))
         return String(format: "%d:%02d", total / 60, total % 60)
     }
-
-    private static func parseLRC(_ rawLRC: String?, totalDuration: TimeInterval) -> [ParsedLRCLine] {
-        guard let rawLRC, !rawLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return []
-        }
-
-        var rawEntries: [(TimeInterval, String)] = []
-        for rawLine in rawLRC.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("["), let closeBracket = line.firstIndex(of: "]") else {
-                continue
-            }
-            let tag = String(line[line.index(after: line.startIndex)..<closeBracket])
-            let text = String(line[line.index(after: closeBracket)...]).trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty, let time = parseTimestamp(tag) else {
-                continue
-            }
-            rawEntries.append((time, text))
-        }
-
-        rawEntries.sort { $0.0 < $1.0 }
-        return rawEntries.enumerated().map { index, entry in
-            let nextTime = (index + 1 < rawEntries.count)
-                ? max(entry.0 + 0.5, rawEntries[index + 1].0)
-                : max(entry.0 + 3.0, totalDuration)
-            return ParsedLRCLine(id: index, startTime: entry.0, endTime: nextTime, text: entry.1)
-        }
-    }
-
-    private static func parseTimestamp(_ tag: String) -> TimeInterval? {
-        let parts = tag.split(separator: ":")
-        guard parts.count == 2,
-              let minutes = Double(parts[0]),
-              let seconds = Double(parts[1]) else {
-            return nil
-        }
-        return minutes * 60 + seconds
-    }
 }
 
 /// Lightweight diagnostic sheet accessed via `··· -> 查看直链诊断`.
@@ -1025,5 +855,16 @@ private struct CustomSleepTimerSheet: View {
         }
         .buttonStyle(.bordered)
         .font(.subheadline.monospacedDigit())
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func clippedIfDragging(radius: CGFloat) -> some View {
+        if radius > 0.5 {
+            clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        } else {
+            self
+        }
     }
 }

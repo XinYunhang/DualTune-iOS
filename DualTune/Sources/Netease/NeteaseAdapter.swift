@@ -907,4 +907,70 @@ public final class NeteaseAdapter: MusicSourceAdapter, @unchecked Sendable {
         UserDefaults.standard.set(generated, forKey: key)
         return generated
     }
+
+    // MARK: - Lyrics
+
+    /// Fetches word-by-word (`yrc`), line-by-line (`lrc`), and translated (`tlyric`) lyrics via `/eapi/song/lyric/v1`.
+    public func fetchLyrics(for track: Track) async throws -> LyricPayload {
+        guard track.platform == .netease else {
+            throw PlaybackError.unsupportedSource("NeteaseAdapter cannot fetch \(track.platform.shortTag) lyrics")
+        }
+
+        let (json, _) = try await postEapi(
+            eapiPath: "/eapi/song/lyric/v1",
+            apiPath: "/api/song/lyric/v1",
+            params: [
+                "id": track.rawId,
+                "cp": false,
+                "lv": 1,
+                "tv": 1,
+                "yv": 1,
+                "rv": 0,
+                "kv": 0
+            ]
+        )
+
+        let noLyric = (json["nolyric"] as? Bool) ?? false
+        let yrcDict = json["yrc"] as? [String: Any]
+        let lrcDict = json["lrc"] as? [String: Any]
+        let tlyricDict = json["tlyric"] as? [String: Any]
+        let ytlrcDict = json["ytlrc"] as? [String: Any]
+
+        let rawYRC = (yrcDict?["lyric"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLRC = (lrcDict?["lyric"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTrans = ((ytlrcDict?["lyric"] as? String) ?? (tlyricDict?["lyric"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasYRC = !(rawYRC ?? "").isEmpty && !NetEaseYrcParser.parseLyricLines(from: rawYRC ?? "").isEmpty
+        let hasLRC = !(rawLRC ?? "").isEmpty
+
+        let modeLabel: String
+        if noLyric && !hasYRC && !hasLRC {
+            modeLabel = "纯音乐"
+        } else if hasYRC {
+            modeLabel = "YRC 逐字"
+        } else if hasLRC {
+            modeLabel = "LRC 逐行"
+        } else {
+            modeLabel = "无歌词"
+        }
+
+        logger.info(
+            category: .netease,
+            "Fetched NetEase lyrics",
+            metadata: [
+                "trackId": track.id,
+                "mode": modeLabel,
+                "hasTrans": (rawTrans?.isEmpty == false) ? "true" : "false"
+            ]
+        )
+
+        return LyricPayload(
+            originalLRC: rawLRC,
+            translatedLRC: rawTrans,
+            wordByWordRaw: hasYRC ? rawYRC : nil,
+            isInstrumental: noLyric && !hasYRC && !hasLRC,
+            formatHint: hasYRC ? "yrc" : (hasLRC ? "lrc" : nil)
+        )
+    }
 }

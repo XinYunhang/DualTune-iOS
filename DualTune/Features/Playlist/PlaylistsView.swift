@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Tab 3 ("资料库"): 2-column rounded cover playlist grid with reserved shelf view slot and clean filter.
+/// Tab 3 ("资料库"): Borderless 2-column square playlist grid matching Apple Music visual language,
+/// with source filtering, pull-to-refresh, and reserved Rewind shelf slot.
 struct PlaylistsView: View {
     @Bindable var coordinator: AppCoordinator
 
@@ -21,7 +22,7 @@ struct PlaylistsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 24)
+                .padding(.bottom, 28)
             }
             .refreshable {
                 await coordinator.refreshPlaylists()
@@ -32,9 +33,9 @@ struct PlaylistsView: View {
                     // Reserved view-mode toggle slot for the upcoming Rewind record shelf.
                     Menu {
                         Button {
-                            // Grid mode is active in Phase 1.5
+                            // Square grid mode active
                         } label: {
-                            Label("封面网格", systemImage: "checkmark")
+                            Label("方形网格", systemImage: "checkmark")
                         }
 
                         Button {
@@ -108,7 +109,8 @@ struct PlaylistsView: View {
                             .buttonStyle(.plain)
                         }
                         .padding(12)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(Color(.secondarySystemFill).opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
             }
@@ -155,52 +157,11 @@ struct PlaylistsView: View {
                             audioEngine: coordinator.audioEngine
                         )
                     } label: {
-                        playlistGridCard(playlist)
+                        SquarePlaylistCardView(playlist: playlist)
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-    }
-
-    private func playlistGridCard(_ playlist: Playlist) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ArtworkThumbnailView(
-                url: playlist.coverURL,
-                cornerRadius: 14,
-                fallbackSymbol: playlist.isLikedPlaylist ? "heart.fill" : "music.note.list",
-                fallbackAccent: playlist.isLikedPlaylist ? Color.pink : Color.secondary
-            )
-            .aspectRatio(1, contentMode: .fit)
-            .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 4)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    if playlist.isLikedPlaylist {
-                        Image(systemName: "heart.fill")
-                            .font(.caption2)
-                            .foregroundStyle(Color.pink)
-                    }
-                    Text(playlist.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(1)
-                }
-
-                Text(subtitleText(playlist))
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .contentShape(Rectangle())
-    }
-
-    private func subtitleText(_ playlist: Playlist) -> String {
-        let countText = playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : playlist.platform.displayName
-        if !playlist.creatorName.isEmpty && playlist.trackCount > 0 {
-            return "\(countText) · \(playlist.creatorName)"
-        }
-        return countText
     }
 }

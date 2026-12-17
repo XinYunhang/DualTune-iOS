@@ -34,6 +34,9 @@ public protocol MusicSourceAdapter: AnyObject, Sendable {
 
     /// Fetches all tracks inside a `Playlist` mapped into unified `Track` models.
     func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track]
+
+    /// Fetches word-by-word and/or line-by-line lyrics (plus translation) for a track.
+    func fetchLyrics(for track: Track) async throws -> LyricPayload
 }
 
 public extension MusicSourceAdapter {
@@ -96,6 +99,8 @@ public protocol MusicSourceAggregating: AnyObject, Sendable {
     func fetchUserPlaylists(filter: SearchSourceFilter) async -> SourcePlaylistsOutcome
 
     func fetchPlaylistTracks(playlist: Playlist) async throws -> [Track]
+
+    func fetchLyrics(for track: Track) async throws -> LyricPayload
 
     func checkAllAuthStatuses() async -> [MusicPlatform: AuthStatus]
 }

@@ -98,20 +98,26 @@ public enum PreferredAudioQuality: String, Codable, CaseIterable, Identifiable, 
     }
 }
 
-/// Reserved lyric container for future Phase 2+ rendering; unused in Phase 1 UI.
+/// Lyric container carrying raw YRC/QRC/LRC payloads and translation strings.
 public struct LyricPayload: Hashable, Codable, Sendable {
     public let originalLRC: String?
     public let translatedLRC: String?
     public let wordByWordRaw: String?
+    public let isInstrumental: Bool
+    public let formatHint: String?
 
     public init(
         originalLRC: String? = nil,
         translatedLRC: String? = nil,
-        wordByWordRaw: String? = nil
+        wordByWordRaw: String? = nil,
+        isInstrumental: Bool = false,
+        formatHint: String? = nil
     ) {
         self.originalLRC = originalLRC
         self.translatedLRC = translatedLRC
         self.wordByWordRaw = wordByWordRaw
+        self.isInstrumental = isInstrumental
+        self.formatHint = formatHint
     }
 }
 

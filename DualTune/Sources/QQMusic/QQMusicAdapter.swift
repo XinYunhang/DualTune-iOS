@@ -1705,4 +1705,222 @@ public final class QQMusicAdapter: MusicSourceAdapter, @unchecked Sendable {
     private static func randomLowerHex(bytes count: Int) -> String {
         (0..<count).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
+
+    // MARK: - Lyrics (QRC + LRC Fallback)
+
+    /// Fetches QQ Music lyrics: prefers encrypted word-by-word QRC via `lyric_download.fcg` (requires numeric `song_id` + `Referer: https://y.qq.com/`),
+    /// and seamlessly falls back to `fcg_query_lyric_new.fcg` (`songmid`) for LRC + Base64 translation when numeric ID or QRC is unavailable.
+    public func fetchLyrics(for track: Track) async throws -> LyricPayload {
+        guard track.platform == .qq else {
+            throw PlaybackError.unsupportedSource("QQMusicAdapter cannot fetch \(track.platform.shortTag) lyrics")
+        }
+
+        let songMid = track.rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var numericSongID: Int64? = int64Value(track.adapterOpaqueMeta["song_id"])
+
+        if numericSongID == nil || (numericSongID ?? 0) <= 0 {
+            numericSongID = await fetchSongDetailNumericID(for: songMid)
+        }
+
+        // 1. Primary path: word-by-word QRC via `lyric_download.fcg`
+        if let musicID = numericSongID, musicID > 0 {
+            do {
+                if let qrcPayload = try await fetchQRCLyrics(musicID: musicID, trackID: track.id) {
+                    return qrcPayload
+                }
+            } catch {
+                logger.debug(
+                    category: .qqMusic,
+                    "QQ QRC lyric_download failed; falling back to fcg_query_lyric_new",
+                    metadata: ["trackId": track.id, "musicId": "\(musicID)", "error": error.localizedDescription]
+                )
+            }
+        } else {
+            logger.debug(
+                category: .qqMusic,
+                "QQ numeric song_id unavailable; falling back to songmid LRC endpoint",
+                metadata: ["trackId": track.id, "songmid": songMid]
+            )
+        }
+
+        // 2. Fallback path: line-by-line Base64 LRC + translation via `fcg_query_lyric_new.fcg`
+        return try await fetchFallbackLRCLyrics(songMid: songMid, trackID: track.id)
+    }
+
+    private func fetchSongDetailNumericID(for songMid: String) async -> Int64? {
+        guard !songMid.isEmpty else { return nil }
+        do {
+            let (json, _) = try await postMusicu(
+                req: [
+                    "module": "music.pf_song_detail_svr",
+                    "method": "get_song_detail_yqq",
+                    "param": [
+                        "song_type": 0,
+                        "song_mid": songMid
+                    ]
+                ],
+                endpointTag: "get_song_detail_yqq"
+            )
+            let req0 = json["req_0"] as? [String: Any]
+            let dataDict = req0?["data"] as? [String: Any]
+            let trackInfo = dataDict?["track_info"] as? [String: Any]
+            return int64Value(trackInfo?["id"])
+        } catch {
+            return nil
+        }
+    }
+
+    private func fetchQRCLyrics(musicID: Int64, trackID: String) async throws -> LyricPayload? {
+        guard let url = URL(string: "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg") else {
+            return nil
+        }
+
+        let bodyString = "musicid=\(musicID)&version=15&miniversion=82&lrctype=4"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = bodyString.data(using: .utf8)
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        request.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
+
+        let response = try await httpClient.send(
+            request,
+            category: .qqMusic,
+            endpointLabel: "lyric_download.fcg"
+        )
+        guard let rawText = String(data: response.data, encoding: .utf8)?
+            .replacingOccurrences(of: "<!--", with: "")
+            .replacingOccurrences(of: "-->", with: "") else {
+            return nil
+        }
+
+        guard let hexContent = QQMusicQrcDecoder.extractTagText("content", from: rawText),
+              let decryptedQRC = QQMusicQrcDecoder.decrypt(hex: hexContent),
+              !decryptedQRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let parsedWords = QQMusicQrcDecoder.parseLyricLines(from: decryptedQRC)
+        guard !parsedWords.isEmpty else {
+            return nil
+        }
+
+        var decryptedTrans: String?
+        if let hexTrans = QQMusicQrcDecoder.extractTagText("contentts", from: rawText) {
+            decryptedTrans = QQMusicQrcDecoder.decrypt(hex: hexTrans)
+        }
+
+        logger.info(
+            category: .qqMusic,
+            "Fetched QQ lyrics",
+            metadata: [
+                "trackId": trackID,
+                "musicId": "\(musicID)",
+                "mode": "QRC 逐字",
+                "lines": "\(parsedWords.count)",
+                "hasTrans": (decryptedTrans?.isEmpty == false) ? "true" : "false"
+            ]
+        )
+
+        return LyricPayload(
+            originalLRC: nil,
+            translatedLRC: decryptedTrans,
+            wordByWordRaw: decryptedQRC,
+            isInstrumental: false,
+            formatHint: "qrc"
+        )
+    }
+
+    private func fetchFallbackLRCLyrics(songMid: String, trackID: String) async throws -> LyricPayload {
+        var components = URLComponents(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "songmid", value: songMid),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "nobase64", value: "0")
+        ]
+        guard let url = components.url else {
+            throw PlaybackError.networkUnavailable(detail: "无效的 QQ 歌词 URL")
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(Self.referer, forHTTPHeaderField: "Referer")
+        request.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
+        if let cookies = keychain.loadCredentials(for: .qq)?.cookieHeaderString, !cookies.isEmpty {
+            request.setValue(cookies, forHTTPHeaderField: "Cookie")
+        }
+
+        let response = try await httpClient.send(
+            request,
+            category: .qqMusic,
+            endpointLabel: "fcg_query_lyric_new.fcg"
+        )
+
+        guard let rawBody = String(data: response.data, encoding: .utf8) else {
+            return LyricPayload(originalLRC: nil, translatedLRC: nil, wordByWordRaw: nil, isInstrumental: false, formatHint: nil)
+        }
+
+        let cleanedJSONText = Self.stripJSONPWrapperIfPresent(rawBody)
+        guard let jsonData = cleanedJSONText.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            return LyricPayload(originalLRC: nil, translatedLRC: nil, wordByWordRaw: nil, isInstrumental: false, formatHint: nil)
+        }
+
+        let rawLRC = Self.decodeBase64UTF8(json["lyric"] as? String)
+        let rawTrans = Self.decodeBase64UTF8(json["trans"] as? String)
+        let trimmedLRC = rawLRC?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTrans = rawTrans?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let lowered = (trimmedLRC ?? "").lowercased()
+        let isInstrumental = lowered.contains("此歌曲为没有填词的纯音乐")
+            || lowered.contains("纯音乐，请欣赏")
+
+        let modeLabel: String
+        if isInstrumental {
+            modeLabel = "纯音乐"
+        } else if !(trimmedLRC ?? "").isEmpty {
+            modeLabel = "LRC 逐行"
+        } else {
+            modeLabel = "无歌词"
+        }
+
+        logger.info(
+            category: .qqMusic,
+            "Fetched QQ lyrics",
+            metadata: [
+                "trackId": trackID,
+                "songmid": songMid,
+                "mode": modeLabel,
+                "hasTrans": (trimmedTrans?.isEmpty == false) ? "true" : "false"
+            ]
+        )
+
+        return LyricPayload(
+            originalLRC: trimmedLRC,
+            translatedLRC: trimmedTrans,
+            wordByWordRaw: nil,
+            isInstrumental: isInstrumental,
+            formatHint: (trimmedLRC?.isEmpty == false) ? "lrc" : nil
+        )
+    }
+
+    private static func stripJSONPWrapperIfPresent(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.hasPrefix("{"),
+              let openParen = trimmed.firstIndex(of: "("),
+              let closeParen = trimmed.lastIndex(of: ")"),
+              openParen < closeParen else {
+            return trimmed
+        }
+        return String(trimmed[trimmed.index(after: openParen)..<closeParen])
+    }
+
+    private static func decodeBase64UTF8(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let compact = raw.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard !compact.isEmpty, let data = Data(base64Encoded: compact) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
 }

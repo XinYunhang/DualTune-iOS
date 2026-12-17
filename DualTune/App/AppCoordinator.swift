@@ -125,6 +125,7 @@ public final class AppCoordinator {
         static let favoriteTrackIDs = "com.dualtune.favoriteTrackIDs"
         static let appearanceMode = "com.dualtune.appearanceMode"
         static let defaultSleepTimerPreset = "com.dualtune.defaultSleepTimerPreset"
+        static let showLyricTranslation = "com.dualtune.showLyricTranslation"
     }
 
     public let keychain: KeychainStore
@@ -161,6 +162,13 @@ public final class AppCoordinator {
         }
     }
 
+    public var showLyricTranslation: Bool {
+        didSet {
+            guard showLyricTranslation != oldValue else { return }
+            UserDefaults.standard.set(showLyricTranslation, forKey: StorageKeys.showLyricTranslation)
+        }
+    }
+
     // MARK: - Local History & Favorites
 
     public private(set) var recentTracks: [Track] = []
@@ -175,12 +183,17 @@ public final class AppCoordinator {
     public var searchPlatformErrors: [MusicPlatform: PlaybackError] = [:]
     public var isSearching: Bool = false
 
-    // MARK: - Playlist State
+    // MARK: - Playlist & Lyrics State
 
     public var playlistFilter: SearchSourceFilter = .all
     public var playlists: [Playlist] = []
     public var playlistErrors: [MusicPlatform: PlaybackError] = [:]
     public var isLoadingPlaylists: Bool = false
+
+    public private(set) var activeLyricsTrackID: String? = nil
+    public private(set) var activeLyricsDocument: ParsedLyricsDocument? = nil
+    public private(set) var isLoadingLyrics: Bool = false
+    public private(set) var lyricsErrorMessage: String? = nil
 
     // MARK: - Auth State
 
@@ -203,6 +216,8 @@ public final class AppCoordinator {
     @ObservationIgnored private let qualityBox = QualityPreferenceBox()
     @ObservationIgnored private var recentTrackCancellable: AnyCancellable?
     @ObservationIgnored private var lastRecordedTrackID: String?
+    @ObservationIgnored private var lyricsCache: [String: ParsedLyricsDocument] = [:]
+    @ObservationIgnored private var lyricsFetchTask: Task<Void, Never>?
 
     public init(
         keychain: KeychainStore = .shared,
@@ -230,6 +245,12 @@ public final class AppCoordinator {
             self.defaultSleepTimerPreset = parsedTimer
         } else {
             self.defaultSleepTimerPreset = .min30
+        }
+
+        if UserDefaults.standard.object(forKey: StorageKeys.showLyricTranslation) != nil {
+            self.showLyricTranslation = UserDefaults.standard.bool(forKey: StorageKeys.showLyricTranslation)
+        } else {
+            self.showLyricTranslation = true
         }
 
         self.recentTracks = Self.loadRecentTracks()
@@ -442,6 +463,70 @@ public final class AppCoordinator {
 
     public func fetchTracks(for playlist: Playlist) async throws -> [Track] {
         try await sourceHub.fetchPlaylistTracks(playlist: playlist)
+    }
+
+    // MARK: - Lyrics Loading & Caching
+
+    public func loadLyricsIfNeeded(for track: Track?, forceReload: Bool = false) {
+        lyricsFetchTask?.cancel()
+        lyricsErrorMessage = nil
+
+        guard let track else {
+            activeLyricsTrackID = nil
+            activeLyricsDocument = nil
+            isLoadingLyrics = false
+            return
+        }
+
+        activeLyricsTrackID = track.id
+
+        if track.rawId.hasPrefix("fixture-") {
+            isLoadingLyrics = false
+            activeLyricsDocument = ParsedLyricsDocument(lines: [], kind: .empty, hasTranslation: false, sourceSummary: "测试流")
+            return
+        }
+
+        if !forceReload, let cached = lyricsCache[track.id] {
+            isLoadingLyrics = false
+            activeLyricsDocument = cached
+            return
+        }
+
+        if !forceReload, let embeddedPayload = track.lyrics {
+            let parsed = LyricsParserService.parse(embeddedPayload)
+            if !parsed.lines.isEmpty || parsed.kind == .instrumental {
+                lyricsCache[track.id] = parsed
+                isLoadingLyrics = false
+                activeLyricsDocument = parsed
+                return
+            }
+        }
+
+        activeLyricsDocument = nil
+        isLoadingLyrics = true
+
+        lyricsFetchTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let payload = try await sourceHub.fetchLyrics(for: track)
+                guard !Task.isCancelled else { return }
+                let parsed = LyricsParserService.parse(payload)
+                self.lyricsCache[track.id] = parsed
+                if self.activeLyricsTrackID == track.id {
+                    self.activeLyricsDocument = parsed
+                    self.isLoadingLyrics = false
+                    self.lyricsErrorMessage = nil
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                if self.activeLyricsTrackID == track.id {
+                    self.isLoadingLyrics = false
+                    self.lyricsErrorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     public func playPlaylistTracks(_ tracks: [Track], startIndex: Int = 0) {

@@ -50,7 +50,7 @@ struct PlaylistDetailView: View {
                 }
             }
         }
-        .navigationTitle(playlist.title)
+        .navigationTitle(playlist.displayTitleNormalized)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .task {
@@ -58,36 +58,29 @@ struct PlaylistDetailView: View {
         }
     }
 
+    private var detailSubtitle: String {
+        let count = tracks.isEmpty ? playlist.trackCount : tracks.count
+        let source = playlist.platform == .netease ? "网易云" : "QQ 音乐"
+        return count > 0 ? "\(source) · \(count) 首" : source
+    }
+
     private var headerCard: some View {
         VStack(spacing: 14) {
-            ArtworkThumbnailView(
-                url: playlist.coverURL,
-                cornerRadius: 18,
-                fallbackSymbol: playlist.isLikedPlaylist ? "heart.fill" : "music.note.list",
-                fallbackAccent: playlist.isLikedPlaylist ? Color.pink : Color.secondary
-            )
-            .frame(width: 220, height: 220)
-            .shadow(color: Color.black.opacity(0.16), radius: 18, x: 0, y: 10)
+            PlaylistCoverView(playlist: playlist, cornerRadius: 14, likedIconSize: 80)
+                .frame(width: 224, height: 224)
+                .shadow(color: Color.black.opacity(0.14), radius: 16, x: 0, y: 8)
 
             VStack(spacing: 5) {
-                Text(playlist.title)
+                Text(playlist.displayTitleNormalized)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(Color.primary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
 
-                HStack(spacing: 6) {
-                    Text(playlist.platform.displayName)
-                    if !playlist.creatorName.isEmpty {
-                        Text("·")
-                        Text(playlist.creatorName)
-                    }
-                    Text("·")
-                    Text("共 \(tracks.isEmpty ? playlist.trackCount : tracks.count) 首")
-                }
-                .font(.caption)
-                .foregroundStyle(Color.secondary)
-                .lineLimit(1)
+                Text(detailSubtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
             }
 
             HStack(spacing: 12) {

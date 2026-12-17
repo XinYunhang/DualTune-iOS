@@ -175,6 +175,13 @@ public final class MusicSourceHub: MusicSourceAggregating, Sendable {
         return try await adapter.fetchPlaylistTracks(playlist: playlist)
     }
 
+    public func fetchLyrics(for track: Track) async throws -> LyricPayload {
+        guard let adapter = adapters[track.platform] else {
+            throw PlaybackError.unsupportedSource("未找到 \(track.platform.displayName) 适配器")
+        }
+        return try await adapter.fetchLyrics(for: track)
+    }
+
     public func checkAllAuthStatuses() async -> [MusicPlatform: AuthStatus] {
         var statuses: [MusicPlatform: AuthStatus] = [:]
         await withTaskGroup(of: (MusicPlatform, AuthStatus).self) { group in

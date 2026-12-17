@@ -64,7 +64,9 @@ struct FluidArtworkBackgroundView: View {
                     endPoint: .bottom
                 )
             }
+            .ignoresSafeArea(.all)
         }
+        .ignoresSafeArea(.all)
         .task(id: artworkURL) {
             await loadPalette(for: artworkURL)
         }

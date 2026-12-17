@@ -5,9 +5,39 @@ import SwiftUI
 struct SearchPlaybackView: View {
     @Bindable var coordinator: AppCoordinator
 
+    @FocusState private var searchFocused: Bool
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索歌曲、歌手或专辑", text: $coordinator.searchKeyword)
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .onSubmit { triggerSearch() }
+                    if !coordinator.searchKeyword.isEmpty {
+                        Button {
+                            coordinator.searchKeyword = ""
+                            searchFocused = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("清空搜索")
+                    }
+                    if searchFocused {
+                        Button("取消") { searchFocused = false }
+                            .font(.subheadline)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .glassEffect(.regular, in: Capsule())
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+
                 Picker("音源", selection: $coordinator.searchFilter) {
                     ForEach(SearchSourceFilter.allCases) { filter in
                         Text(filter.displayName).tag(filter)
@@ -20,11 +50,8 @@ struct SearchPlaybackView: View {
 
                 contentBody
             }
-            .navigationTitle("搜索")
-            .searchable(text: $coordinator.searchKeyword, prompt: "搜索歌曲、歌手或专辑")
-            .onSubmit(of: .search) {
-                triggerSearch()
-            }
+            .scrollDismissesKeyboard(.interactively)
+            .unifiedTabHeader("搜索", coordinator: coordinator)
             .onChange(of: coordinator.searchKeyword) { _, newValue in
                 if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     coordinator.searchResults = []
@@ -241,6 +268,7 @@ struct SearchPlaybackView: View {
     }
 
     private func triggerSearch() {
+        searchFocused = false
         Task {
             await coordinator.performSearch()
         }

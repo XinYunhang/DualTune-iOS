@@ -4,6 +4,7 @@ import SwiftUI
 /// with source filtering, pull-to-refresh, and reserved Rewind shelf slot.
 struct PlaylistsView: View {
     @Bindable var coordinator: AppCoordinator
+    @Namespace private var playlistNamespace
 
     @State private var hasLoadedOnce = false
 
@@ -27,30 +28,24 @@ struct PlaylistsView: View {
             .refreshable {
                 await coordinator.refreshPlaylists(silent: false, force: true)
             }
-            .navigationTitle("资料库")
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    // Reserved view-mode toggle slot for the upcoming Rewind record shelf.
-                    Menu {
-                        Button {
-                            // Square grid mode active
-                        } label: {
-                            Label("方形网格", systemImage: "checkmark")
-                        }
-
-                        Button {
-                            coordinator.showToast("唱片侧脊架视图将在下阶段上线")
-                        } label: {
-                            Label("唱片架视图（即将上线）", systemImage: "books.vertical")
-                        }
+            .unifiedTabHeader("资料库", coordinator: coordinator) {
+                Menu {
+                    Button {
+                        coordinator.selectedRootTab = .library
                     } label: {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.subheadline.weight(.medium))
+                        Label("方形网格", systemImage: "checkmark")
                     }
-                    .accessibilityLabel("切换视图模式")
-
-                    AvatarButtonView(coordinator: coordinator)
+                    Button {
+                        coordinator.selectedRootTab = .explore
+                    } label: {
+                        Label("唱片架", systemImage: "books.vertical")
+                    }
+                } label: {
+                    Image(systemName: "square.grid.2x2")
+                        .frame(width: 36, height: 36)
+                        .glassEffect(.regular.interactive(), in: Circle())
                 }
+                .accessibilityLabel("切换视图模式")
             }
             .task {
                 guard !hasLoadedOnce else { return }
@@ -153,16 +148,9 @@ struct PlaylistsView: View {
         } else {
             LazyVGrid(columns: gridColumns, spacing: 18) {
                 ForEach(coordinator.playlists) { playlist in
-                    NavigationLink {
-                        PlaylistDetailView(
-                            playlist: playlist,
-                            coordinator: coordinator,
-                            audioEngine: coordinator.audioEngine
-                        )
-                    } label: {
+                    PlaylistZoomLink(playlist: playlist, coordinator: coordinator, namespace: playlistNamespace) {
                         SquarePlaylistCardView(playlist: playlist)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }

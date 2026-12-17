@@ -4,6 +4,7 @@ import SwiftUI
 /// for Recent Plays and Liked / Synced Playlists matching Apple Music visual hierarchy.
 struct HomeView: View {
     @Bindable var coordinator: AppCoordinator
+    @Namespace private var playlistNamespace
 
     private var sortedPlaylists: [Playlist] {
         coordinator.playlists.sorted { lhs, rhs in
@@ -18,7 +19,6 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
-                    headerRow
                     recentPlaysSection
                     syncedPlaylistsSection
                 }
@@ -27,25 +27,8 @@ struct HomeView: View {
             .refreshable {
                 await coordinator.refreshPlaylists(silent: false, force: true)
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .unifiedTabHeader("主页", coordinator: coordinator)
         }
-    }
-
-    // MARK: - Top Header
-
-    private var headerRow: some View {
-        HStack(alignment: .center) {
-            Text("主页")
-                .font(.system(size: 34, weight: .bold))
-                .foregroundStyle(Color.primary)
-
-            Spacer()
-
-            AvatarButtonView(coordinator: coordinator)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 2)
     }
 
     // MARK: - Section 1: 最近播放 >
@@ -147,17 +130,10 @@ struct HomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(sortedPlaylists.prefix(16)) { playlist in
-                            NavigationLink {
-                                PlaylistDetailView(
-                                    playlist: playlist,
-                                    coordinator: coordinator,
-                                    audioEngine: coordinator.audioEngine
-                                )
-                            } label: {
+                            PlaylistZoomLink(playlist: playlist, coordinator: coordinator, namespace: playlistNamespace) {
                                 SquarePlaylistCardView(playlist: playlist)
                                     .frame(width: 160)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 16)

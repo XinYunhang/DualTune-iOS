@@ -16,20 +16,20 @@ struct ExplorePlaceholderView: View {
                          loading: !ready || library.loading, filter: filter,
                          spines: spines, focus: $focus)
                 .safeAreaInset(edge: .bottom, spacing: 0) { filters }
-                .navigationTitle("唱片架")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            withAnimation(reduced ? .smooth : .spring(duration: 0.42)) {
-                                spines.toggle()
-                            }
-                        } label: {
-                            Label(spines ? "翻阅" : "侧脊", systemImage: spines ? "square.stack" : "books.vertical")
-                                .labelStyle(.titleAndIcon)
-                                .font(.subheadline.weight(.medium))
+                .unifiedTabHeader("唱片架", coordinator: coordinator) {
+                    Button {
+                        withAnimation(reduced ? .smooth : .spring(duration: 0.42)) {
+                            spines.toggle()
                         }
+                    } label: {
+                        Label(spines ? "翻阅" : "侧脊", systemImage: spines ? "square.stack" : "books.vertical")
+                            .labelStyle(.titleAndIcon)
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                            .glassEffect(.regular.interactive(), in: Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
                 .sensoryFeedback(.selection, trigger: spines)
                 .task(id: library) {
@@ -73,6 +73,7 @@ struct ExplorePlaceholderView: View {
 
 private struct CrateBrowser: View {
     let coordinator: AppCoordinator
+    @Namespace private var playlistNamespace
     let playlists: [Playlist]
     let loading: Bool
     let filter: CrateFilter
@@ -149,9 +150,7 @@ private struct CrateBrowser: View {
 
     @ViewBuilder private func entry(_ record: CrateRecord, tracks: [Track]) -> some View {
         if let playlist = record.playlist {
-            NavigationLink {
-                PlaylistDetailView(playlist: playlist, coordinator: coordinator, audioEngine: coordinator.audioEngine)
-            } label: {
+            PlaylistZoomLink(playlist: playlist, coordinator: coordinator, namespace: playlistNamespace) {
                 CrateSleeve(record: record, spine: spines)
             }
         } else if let index = record.trackIndex {

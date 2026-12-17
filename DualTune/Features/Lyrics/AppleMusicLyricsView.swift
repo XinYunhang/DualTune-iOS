@@ -9,6 +9,10 @@ struct AppleMusicLyricsView: View {
     @Bindable var coordinator: AppCoordinator
     let lyricsSync: LyricsSyncEngine
     let currentTrack: Track?
+    let controlsHidden: Bool
+    let setControlsHidden: (Bool) -> Void
+
+    @State private var scrollIntent = LyricScrollIntent()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -52,7 +56,9 @@ struct AppleMusicLyricsView: View {
                 case .empty:
                     emptyPlaceholder
                 case .wordByWord, .lineByLine:
-                    lyricsScrollBody(document: document)
+                    GeometryReader { viewport in
+                        lyricsScrollBody(document: document, minimumHeight: viewport.size.height)
+                    }
                 }
             } else {
                 emptyPlaceholder
@@ -67,13 +73,14 @@ struct AppleMusicLyricsView: View {
             scrollReturnTask?.cancel()
             scrollReturnTask = nil
             isUserScrolling = false
+            scrollIntent.beginPhase(dragging: false)
             lyricsSync.setViewActive(false)
         }
     }
 
     // MARK: - Synced Lyrics Scroll Stage (Pure Alpha Mask + Inner 24pt Padding)
 
-    private func lyricsScrollBody(document: ParsedLyricsDocument) -> some View {
+    private func lyricsScrollBody(document: ParsedLyricsDocument, minimumHeight: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 28) {
@@ -112,6 +119,15 @@ struct AppleMusicLyricsView: View {
                     Color.clear.frame(height: 110)
                 }
                 .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, minHeight: minimumHeight, alignment: .topLeading)
+                .background {
+                    // Only blank space handles recall. Lyric buttons keep their normal seek action.
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { setControlsHidden(false) }
+                        .allowsHitTesting(controlsHidden)
+                        .accessibilityHidden(true)
+                }
             }
             .mask(
                 LinearGradient(
@@ -125,7 +141,15 @@ struct AppleMusicLyricsView: View {
                     endPoint: .bottom
                 )
             )
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentOffset.y
+            } action: { old, new in
+                if let hidden = scrollIntent.change(by: new - old, hidden: controlsHidden) {
+                    setControlsHidden(hidden)
+                }
+            }
             .onScrollPhaseChange { _, newPhase in
+                scrollIntent.beginPhase(dragging: newPhase == .interacting)
                 handleScrollPhaseChange(newPhase, proxy: proxy)
             }
             .onChange(of: lyricsSync.activeLineIndex) { _, newIndex in

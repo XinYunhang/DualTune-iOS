@@ -19,6 +19,7 @@ struct FullScreenPlayerView: View {
     @State private var visibleSnapshot: PlaybackSnapshot?
     @Namespace private var modeNamespace
 
+    @State private var lyricsControlsHidden = false
     @State private var displayMode: PlayerDisplayMode = .nowPlaying
     @State private var isShowingCustomTimerSheet = false
     @State private var isShowingDiagnosticsSheet = false
@@ -88,25 +89,30 @@ struct FullScreenPlayerView: View {
                     }
                 }
 
-                if displayMode == .lyrics && activeLyricsHasTranslation {
-                    floatingTranslationBar
-                        .padding(.horizontal, 24)
-                        .transition(.opacity)
+                VStack(spacing: 0) {
+                    if displayMode == .lyrics && activeLyricsHasTranslation {
+                        floatingTranslationBar
+                            .transition(.opacity)
+                    }
+                    if displayMode != .queue {
+                        persistentControlDeck
+                    }
+                    bottomModeBar
                 }
-
-                if displayMode != .queue {
-                    persistentControlDeck
-                        .padding(.horizontal, 24)
-                }
-
-                bottomModeBar
-                    .padding(.horizontal, 24)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(height: lyricsControlsHidden ? 0 : nil, alignment: .top)
+                .opacity(lyricsControlsHidden ? 0 : 1)
+                .allowsHitTesting(!lyricsControlsHidden)
+                .accessibilityHidden(lyricsControlsHidden)
             }
-            .padding(.bottom, 12)
+            .ignoresSafeArea(.container, edges: lyricsControlsHidden ? .bottom : [])
         }
         .preferredColorScheme(.dark)
         .sensoryFeedback(.impact(weight: .light), trigger: modeHapticTrigger)
         .onReceive(audioEngine.snapshotPublisher, perform: updatePresentation)
+        .onChange(of: snapshot.currentTrack?.id) { _, _ in setLyricsControlsHidden(false) }
         .task(id: snapshot.currentTrack?.id) {
             coordinator.loadLyricsIfNeeded(for: snapshot.currentTrack)
         }
@@ -131,9 +137,17 @@ struct FullScreenPlayerView: View {
 
     // MARK: - Native Mode Switch
 
+    private func setLyricsControlsHidden(_ hidden: Bool) {
+        guard displayMode == .lyrics, lyricsControlsHidden != hidden else { return }
+        withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .smooth(duration: 0.38)) {
+            lyricsControlsHidden = hidden
+        }
+    }
+
     private func switchDisplayMode(to target: PlayerDisplayMode) {
         guard displayMode != target else { return }
         withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.48, bounce: 0.025)) {
+            lyricsControlsHidden = false
             displayMode = target
         }
     }
@@ -402,7 +416,9 @@ struct FullScreenPlayerView: View {
         AppleMusicLyricsView(
             coordinator: coordinator,
             lyricsSync: coordinator.lyricsSync,
-            currentTrack: snapshot.currentTrack
+            currentTrack: snapshot.currentTrack,
+            controlsHidden: lyricsControlsHidden,
+            setControlsHidden: setLyricsControlsHidden
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .transition(.asymmetric(
@@ -415,6 +431,10 @@ struct FullScreenPlayerView: View {
     private var lyricsTopCompactHeader: some View {
         HStack(spacing: 12) {
             Button {
+                if lyricsControlsHidden {
+                    setLyricsControlsHidden(false)
+                    return
+                }
                 modeHapticTrigger += 1
                 switchDisplayMode(to: .nowPlaying)
             } label: {
@@ -426,7 +446,7 @@ struct FullScreenPlayerView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("返回专辑封面")
+            .accessibilityLabel(lyricsControlsHidden ? "显示播放控制" : "返回专辑封面")
 
             rightActionButtons
                 .matchedGeometryEffect(id: "trackActions", in: modeNamespace, properties: .position)

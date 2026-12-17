@@ -6,6 +6,9 @@ struct PlaylistDetailView: View {
     let playlist: Playlist
     @Bindable var coordinator: AppCoordinator
     let audioEngine: StreamAudioEngine
+    @EnvironmentObject private var crate: CrateStore
+    @State private var editing = false
+    private var title: String { crate.edits[playlist.id]?.name ?? playlist.displayTitleNormalized }
 
     @State private var tracks: [Track] = []
     @State private var isLoading = false
@@ -50,9 +53,19 @@ struct PlaylistDetailView: View {
                 }
             }
         }
-        .navigationTitle(playlist.displayTitleNormalized)
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("自定义封面与名称", systemImage: "pencil") { editing = true }
+                } label: {
+                    Label("歌单选项", systemImage: "ellipsis")
+                }
+            }
+        }
+        .sheet(isPresented: $editing) { CrateEditor(playlist: playlist, store: crate) }
         .task {
             if tracks.isEmpty, let cached = coordinator.cachedTracks(for: playlist), !cached.isEmpty {
                 tracks = cached
@@ -69,12 +82,12 @@ struct PlaylistDetailView: View {
 
     private var headerCard: some View {
         VStack(spacing: 14) {
-            PlaylistCoverView(playlist: playlist, cornerRadius: 14, likedIconSize: 80)
+            LibraryCover(playlist: playlist)
                 .frame(width: 224, height: 224)
                 .shadow(color: Color.black.opacity(0.14), radius: 16, x: 0, y: 8)
 
             VStack(spacing: 5) {
-                Text(playlist.displayTitleNormalized)
+                Text(title)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(Color.primary)
                     .multilineTextAlignment(.center)

@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// Tab 3 ("资料库"): Borderless 2-column square playlist grid matching Apple Music visual language,
-/// with source filtering, pull-to-refresh, and reserved Rewind shelf slot.
+/// Optional grid mode for the Library tab.
 struct PlaylistsView: View {
     @Bindable var coordinator: AppCoordinator
     @Namespace private var playlistNamespace
+    @EnvironmentObject private var crate: CrateStore
 
     @State private var hasLoadedOnce = false
 
@@ -31,12 +31,12 @@ struct PlaylistsView: View {
             .unifiedTabHeader("资料库", coordinator: coordinator) {
                 Menu {
                     Button {
-                        coordinator.selectedRootTab = .library
+                        crate.grid = true
                     } label: {
                         Label("方形网格", systemImage: "checkmark")
                     }
                     Button {
-                        coordinator.selectedRootTab = .explore
+                        crate.grid = false
                     } label: {
                         Label("唱片架", systemImage: "books.vertical")
                     }

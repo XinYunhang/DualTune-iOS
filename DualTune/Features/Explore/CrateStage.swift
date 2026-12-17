@@ -210,6 +210,6 @@ final class StageView: UIView, UIScrollViewDelegate {
             }
             return
         }
-        stage.close()
+        if !stage.wide { stage.close() }
     }
 }

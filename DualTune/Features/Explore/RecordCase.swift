@@ -17,7 +17,7 @@ final class RecordCase {
 
     init(_ record: CrateRecord) {
         self.record = record
-        ink = record.stock
+        ink = record.pigment.value ?? record.stock
         layer.bounds = CGRect(x: 0, y: 0, width: 320, height: 320)
         solid.frame = layer.bounds
         layer.addSublayer(solid)
@@ -57,7 +57,7 @@ final class RecordCase {
         printCase()
         guard let url = record.cover else { return }
         load = Task { [weak self] in
-            let image = await ImageCacheManager.shared.loadImage(for: url)
+            let image = await CratePress.shared.artwork(url)
             let sampledInk = await CratePress.shared.ink(for: url)
             guard let self, !Task.isCancelled else { return }
             CATransaction.begin()
@@ -119,7 +119,7 @@ final class RecordCase {
         detail = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled,
-                  let image = await ImageCacheManager.shared.loadImage(for: url, large: true)?.cgImage,
+                  let image = await CratePress.shared.artwork(url, large: true)?.cgImage,
                   !Task.isCancelled, let self else { return }
             self.hasDetail = true
             CATransaction.begin()

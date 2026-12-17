@@ -6,9 +6,10 @@ enum CrateFilter: String, CaseIterable {
 
 struct CrateRecord: Identifiable {
     let id: String
-    let title: String
+    var title: String
     let subtitle: String
-    let cover: URL?
+    var cover: URL?
+    var pigment = CratePigment()
     let platform: MusicPlatform
     let playlist: Playlist?
     let trackIndex: Int?
@@ -18,7 +19,7 @@ struct CrateRecord: Identifiable {
         self.playlist = playlist
         trackIndex = index
         id = playlist.map { "list/" + $0.id } ?? "track/" + (track?.id ?? "")
-        title = playlist?.title ?? track?.title ?? ""
+        title = playlist?.displayTitleNormalized ?? track?.title ?? ""
         subtitle = playlist.map { "\($0.trackCount) 首" } ?? track?.artists.joined(separator: " / ") ?? ""
         cover = playlist?.coverURL ?? track?.coverURL
         platform = playlist?.platform ?? track?.platform ?? .netease
@@ -44,10 +45,12 @@ struct CrateRecord: Identifiable {
 
 struct CrateLibrary: Equatable {
     let lists: [Playlist]
+    let recent: [Track]
     let source: SearchSourceFilter
     let loading: Bool
 
     @MainActor init(_ coordinator: AppCoordinator) {
+        recent = coordinator.recentTracks
         lists = coordinator.playlists
         source = coordinator.playlistFilter
         loading = coordinator.isLoadingPlaylists || !coordinator.hasLoadedInitialSession

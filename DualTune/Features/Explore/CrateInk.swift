@@ -1,10 +1,12 @@
 import SwiftUI
 
 struct CrateInk: Sendable {
+    let rgb: [Double]
     let paper: Color
     let type: Color
 
     init(_ r: Double, _ g: Double, _ b: Double) {
+        rgb = [r,g,b]
         paper = Color(red: r, green: g, blue: b)
         func linear(_ value: Double) -> Double {
             value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
@@ -23,9 +25,20 @@ actor CratePress {
     static let shared = CratePress()
     private var inks: [URL: CrateInk] = [:]
 
+    private let local = NSCache<NSURL, UIImage>()
+
+    func artwork(_ url: URL, large: Bool = false) async -> UIImage? {
+        if !url.isFileURL { return await ImageCacheManager.shared.loadImage(for: url, large: large) }
+        if let hit = local.object(forKey: url as NSURL) { return hit }
+        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
+        local.countLimit = 12
+        local.setObject(image, forKey: url as NSURL)
+        return image
+    }
+
     func ink(for url: URL) async -> CrateInk? {
         if let ink = inks[url] { return ink }
-        guard let image = await ImageCacheManager.shared.loadImage(for: url)?.cgImage,
+        guard let image = await artwork(url)?.cgImage,
               !Task.isCancelled else { return nil }
         if let ink = inks[url] { return ink }
 

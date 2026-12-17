@@ -130,16 +130,17 @@ struct PlaylistCoverView: View {
 
 /// Borderless Apple Music-style square playlist card: rounded square cover + 2 external text lines below.
 struct SquarePlaylistCardView: View {
+    @EnvironmentObject private var crate: CrateStore
     let playlist: Playlist
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            PlaylistCoverView(playlist: playlist, cornerRadius: 12)
+            LibraryCover(playlist: playlist, radius: 12, iconSize: 64)
                 .aspectRatio(1, contentMode: .fit)
                 .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 4)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(playlist.displayTitleNormalized)
+                Text(crate.edits[playlist.id]?.name ?? playlist.displayTitleNormalized)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.primary)
                     .lineLimit(1)

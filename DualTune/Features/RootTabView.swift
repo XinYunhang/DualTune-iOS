@@ -5,8 +5,10 @@ import SwiftUI
 struct RootTabView: View {
     @Bindable var coordinator: AppCoordinator
     @Namespace private var playerNamespace
+    @StateObject private var crate = CrateStore()
 
     var body: some View {
+        let snapshot = CrateLibrary(coordinator)
         TabView(selection: $coordinator.selectedRootTab) {
             Tab("主页", systemImage: "house", value: RootTab.home) {
                 HomeView(coordinator: coordinator)
@@ -17,13 +19,15 @@ struct RootTabView: View {
             }
 
             Tab("资料库", systemImage: "rectangle.stack", value: RootTab.library) {
-                PlaylistsView(coordinator: coordinator)
+                CrateLibraryView(coordinator: coordinator)
             }
 
             Tab("搜索", systemImage: "magnifyingglass", value: RootTab.search) {
                 SearchPlaybackView(coordinator: coordinator)
             }
         }
+        .environmentObject(crate)
+        .task(id: snapshot) { await crate.synchronize(snapshot, cache: coordinator.cacheStore) }
         .tabBarMinimizeBehavior(.onScrollDown)
         .tabViewBottomAccessory {
             MiniPlayerBarView(audioEngine: coordinator.audioEngine) {

@@ -68,21 +68,3 @@ struct CrateSpine: View {
         return printer.cgImage
     }
 }
-
-struct CrateRow: View {
-    let record: CrateRecord
-    @State private var ink: CrateInk?
-
-    var body: some View {
-        CrateSpine(record: record, ink: ink ?? record.stock)
-            .frame(height: 44 + CGFloat(record.seed % 8))
-            .clipShape(.rect(cornerRadius: 4))
-            .task(id: record.cover) {
-                ink = nil
-                guard let url = record.cover else { return }
-                let sampled = await CratePress.shared.ink(for: url)
-                guard !Task.isCancelled else { return }
-                withAnimation(.smooth(duration: 0.25)) { ink = sampled }
-            }
-    }
-}
